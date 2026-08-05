@@ -1,0 +1,88 @@
+[
+  {
+    "name": "normal_daily",
+    "description": "已知设备、常用国家、日常金额和低风险商户",
+    "transaction": {
+      "transaction_id": "demo_normal_daily",
+      "user_id": "user_normal",
+      "amount": "75.00",
+      "currency": "USD",
+      "merchant_id": "merchant_safe",
+      "device_id": "device_known",
+      "country": "US",
+      "occurred_at": "2026-08-05T08:00:00Z",
+      "merchant_category": "grocery"
+    }
+  },
+  {
+    "name": "small_normal",
+    "description": "远低于平均金额的本地小额交易",
+    "transaction": {
+      "transaction_id": "demo_small_normal",
+      "user_id": "user_normal",
+      "amount": "12.00",
+      "currency": "USD",
+      "merchant_id": "merchant_safe",
+      "device_id": "device_known",
+      "country": "US",
+      "occurred_at": "2026-08-05T09:00:00Z"
+    }
+  },
+  {
+    "name": "large_amount",
+    "description": "已知环境中的大额消费偏移",
+    "transaction": {
+      "transaction_id": "demo_large_amount",
+      "user_id": "user_normal",
+      "amount": "850.00",
+      "currency": "USD",
+      "merchant_id": "merchant_safe",
+      "device_id": "device_known",
+      "country": "US",
+      "occurred_at": "2026-08-05T10:00:00Z"
+    }
+  },
+  {
+    "name": "new_device",
+    "description": "用户首次使用的新设备",
+    "transaction": {
+      "transaction_id": "demo_new_device",
+      "user_id": "user_normal",
+      "amount": "85.00",
+      "currency": "USD",
+      "merchant_id": "merchant_safe",
+      "device_id": "device_new",
+      "country": "US",
+      "occurred_at": "2026-08-05T11:00:00Z"
+    }
+  },
+  {
+    "name": "foreign_country",
+    "description": "常驻美国用户突然在异常国家消费",
+    "transaction": {
+      "transaction_id": "demo_foreign_country",
+      "user_id": "user_normal",
+      "amount": "90.00",
+      "currency": "USD",
+      "merchant_id": "merchant_watch",
+      "device_id": "device_known",
+      "country": "RU",
+      "occurred_at": "2026-08-05T12:00:00Z"
+    }
+  },
+  {
+    "name": "combined_high_risk",
+    "description": "大额、异常国家、受损设备和高风险商户的组合",
+    "transaction": {
+      "transaction_id": "demo_combined_high_risk",
+      "user_id": "user_normal",
+      "amount": "3000.00",
+      "currency": "USD",
+      "merchant_id": "merchant_risky",
+      "device_id": "device_compromised",
+      "country": "RU",
+      "occurred_at": "2026-08-05T03:00:00Z",
+      "merchant_category": "electronics"
+    }
+  }
+]

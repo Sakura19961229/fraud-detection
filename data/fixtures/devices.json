@@ -1,0 +1,30 @@
+[
+  {
+    "device_id": "device_known",
+    "known_user_ids": ["user_normal"],
+    "risk_score": 0.05,
+    "compromised": false,
+    "description": "用户长期使用的 iPhone"
+  },
+  {
+    "device_id": "device_traveler",
+    "known_user_ids": ["user_traveler"],
+    "risk_score": 0.08,
+    "compromised": false,
+    "description": "用户长期使用的 Android 设备"
+  },
+  {
+    "device_id": "device_new",
+    "known_user_ids": [],
+    "risk_score": 0.55,
+    "compromised": false,
+    "description": "首次出现的桌面浏览器"
+  },
+  {
+    "device_id": "device_compromised",
+    "known_user_ids": [],
+    "risk_score": 0.98,
+    "compromised": true,
+    "description": "关联多个已确认欺诈账户的设备"
+  }
+]

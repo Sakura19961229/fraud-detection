@@ -1,0 +1,32 @@
+[
+  {
+    "transaction_id": "hist_001",
+    "user_id": "user_normal",
+    "amount": "72.40",
+    "currency": "USD",
+    "merchant_id": "merchant_safe",
+    "country": "US",
+    "device_id": "device_known",
+    "occurred_at": "2026-07-30T13:00:00Z"
+  },
+  {
+    "transaction_id": "hist_002",
+    "user_id": "user_normal",
+    "amount": "91.20",
+    "currency": "USD",
+    "merchant_id": "merchant_safe",
+    "country": "US",
+    "device_id": "device_known",
+    "occurred_at": "2026-07-22T18:30:00Z"
+  },
+  {
+    "transaction_id": "hist_003",
+    "user_id": "user_traveler",
+    "amount": "180.00",
+    "currency": "USD",
+    "merchant_id": "merchant_travel",
+    "country": "FR",
+    "device_id": "device_traveler",
+    "occurred_at": "2026-07-28T09:15:00Z"
+  }
+]
