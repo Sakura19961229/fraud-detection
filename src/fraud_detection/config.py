@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     log_backup_count: int = Field(default=5, ge=1)
     audit_file: Path = Path("data/audit/investigations.jsonl")
     data_dir: Path = Path("data/fixtures")
+    checkpoint_db_path: Path = Path("data/checkpoints/phase2.db")
+    workflow_audit_file: Path = Path("data/audit/workflow-events.jsonl")
+    workflow_page_size: int = Field(default=20, ge=1, le=100)
+    workflow_max_page_size: int = Field(default=100, ge=1, le=500)
+    workflow_max_retries: int = Field(default=3, ge=0, le=20)
 
     @model_validator(mode="after")
     def normalize_empty_key(self) -> "Settings":

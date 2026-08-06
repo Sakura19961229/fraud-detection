@@ -12,7 +12,7 @@
 |---|---|---|---|
 | Phase 0 | 建立 Agent 可查询的数据基础 | 领域模型、本地夹具、仓储接口、4 个 Tools | 已完成 |
 | Phase 1 | 跑通单 Agent 工具调查 | Mock/Live Investigator、结构化结果、CLI、API、日志审计 | 已完成 |
-| Phase 2 | 引入显式受控工作流 | StateGraph、调查/评分/决策节点、人工复核节点 | 未开始 |
+| Phase 2 | 引入显式受控工作流 | StateGraph、调查/评分/决策节点、人工复核节点 | 已完成 |
 | Phase 3 | 拆分领域专家 | 行为、设备、地理、商户 Agent 与证据聚合 | 未开始 |
 | Phase 4 | 利用非结构化数据 | 案例/投诉文档、检索、RAG Tool、引用来源 | 未开始 |
 | Phase 5 | 引入风险模型 | 特征层、ML 欺诈概率、规则/ML/LLM 融合 | 未开始 |
@@ -39,9 +39,12 @@
 
 ### Phase 2：显式 LangGraph 工作流
 
-- 将调查、证据校验、确定性评分、决策和人工复核拆成显式节点。
-- 为状态恢复、超时、节点级重试和人工中断定义策略。
-- 保留完整节点输入输出，支持回放和审计。
+- 四路 Tool 节点并行收集用户画像、历史交易、设备和商户上下文，全部完成后再生成风险因子。
+- `phase2-v1` 规则节点独立计算 0–100 分；LLM 只解释并引用现有 `factor_id`，校验失败即标记 FAILED。
+- LOW/HIGH 自动完成；MEDIUM 使用 LangGraph `interrupt`、SQLite checkpoint 和同一 `thread_id` 暂停及恢复。
+- 支持人工批准、拒绝和覆盖分数，完整保存原始决定与人工决定。
+- 提供启动、状态查询、待审分页、恢复、失败重试的 JSON 与脱敏 SSE 接口。
+- 工作流状态迁移和最终调查分别审计，应用重启后可恢复本地暂停任务。
 
 ### Phase 3：Multi-Agent
 
@@ -78,22 +81,27 @@
 - 实现统一文本日志、文件轮转、敏感信息遮蔽和 JSONL 审计。
 - 增加 pytest、ruff、mypy 配置以及功能、接口、日志、审计和 Live smoke 测试。
 - 编写中文 README、环境配置样例与仓库持续维护规则。
+- 实现显式 `StateGraph`、四路并行上下文收集、不可变风险因子和 `phase2-v1` 确定性评分。
+- 实现 Mock/Live 结构化 narrative、`factor_id` 引用校验、30/70 决策路由和 MEDIUM 人工中断。
+- 实现 `AsyncSqliteSaver` checkpoint、工作流索引/审核表、应用重启恢复及 FAILED 同线程重试。
+- 实现 `/v2` JSON/SSE 启动、查询、待审分页、恢复和重试接口，以及状态迁移/最终结果双审计。
 
 ## 当前技术决策与限制
 
 - Mock 为默认模式，Live 不会静默降级。
-- 数据只来自版本化本地 JSON，不包含 SQLite、真实数据库、RAG、IP 情报或外部商业 API。
+- 业务数据只来自版本化本地 JSON，不包含真实数据库、RAG、IP 情报或外部商业 API；SQLite 仅保存 Phase 2 checkpoint、索引和模拟审核数据。
 - FastAPI 仅支持无认证的同步单笔请求，不支持批量、队列或后台任务。
 - Mock 规则用于可重复演示，不是经过真实欺诈数据训练或校准的风险模型。
-- Live Agent 的风险分仍来自 LLM，只有等级和动作映射是确定性的；生产方案需要引入规则/ML 评分。
+- `/v1` Live Agent 的风险分仍来自 LLM；`/v2` 的风险分完全来自版本化规则，LLM 只能解释既有风险因子。
 - 日志和本地审计尚不具备生产环境的访问控制、加密、集中存储和保留策略。
+- Phase 2 SQLite 限单进程、单 Uvicorn worker，checkpoint 未加密且只能保存本地模拟数据；生产多实例应迁移 PostgreSQL checkpointer。
 
 ## 下一步工作
 
-1. 收集 SSE 与同步接口运行结果并建立带人工标签的离线评估集。
-2. 为 SSE 增加客户端断开监控、心跳和反向代理超时配置。
-3. 设计 Phase 2 `FraudState`、显式节点边界、失败恢复和人工复核流程。
-4. 把当前 Mock 评分规则迁移为独立的确定性评分节点，避免与 Agent 调查逻辑耦合。
+1. 为 Phase 2 建立更大的带人工标签离线评估集，评估规则阈值、误报率和复核吞吐量。
+2. 为 SSE 增加客户端断开监控、心跳、反向代理超时和慢消费者策略。
+3. 设计 Phase 3 专家节点边界与证据聚合协议，并比较单工作流和 Multi-Agent 的成本/延迟。
+4. 生产化前将 checkpoint 迁移到 PostgreSQL，并加入认证、加密、并发控制和数据保留/清理策略。
 5. 为真实数据源定义端口适配器、认证方式、延迟预算和脱敏策略。
 
 ## 迭代记录
@@ -113,3 +121,14 @@
 - 工具事件输出经过 JSON 转换和递归脱敏；成功流只写一次最终审计，流内异常以 `error` 和 `done` 事件收尾。
 - 增加 Mock SSE、配置前置失败和流内上游失败测试。
 - 已用真实 `gpt-5.5` 验证 Live SSE，可取得全部工具开始/结束事件和最终完整响应，且没有依赖 `on_chat_model_stream`。
+
+### 2026-08-06 — Phase 2 显式 LangGraph 工作流
+
+- 新增 `FraudState` 和显式 StateGraph，四个只读 Tool 节点并行启动，并在全部结束后依次执行风险因子、评分、解释、校验、路由、人工复核和完成节点。
+- 将 Phase 1 Mock 规则迁移为 `phase2-v1` 确定性规则集；增加用户基准币种，跨币种只产生零分 MISSING 因子，不模拟汇率。
+- Live 模式继续使用 `gpt-5.5` 结构化输出；LLM 仅生成 narrative 并引用已存在的 `factor_id`，不能生成分数或决定。
+- MEDIUM 风险使用 LangGraph `interrupt()` 暂停；引入 `AsyncSqliteSaver`、`workflow_runs` 和 `review_decisions`，支持批准、拒绝、覆盖分数、应用重启恢复和 FAILED 同线程重试。
+- 新增完整 `/v2` JSON 与 SSE API、稳定待审游标分页、工作流状态迁移 JSONL 和成功结果单次审计；保留所有 `/v1` 接口。
+- 新增 Phase 2 自动化测试，覆盖自动决定、中断/恢复、重复恢复冲突、人工动作与等级不一致、重启恢复、失败重试、跨币种、证据引用校验、SSE 契约与四路汇聚顺序。
+- 全量 38 项 pytest 回归测试通过；ruff check、ruff format check 和 mypy 质量门槛通过。
+- 已使用真实 `gpt-5.5` 验证 Phase 2 结构化解释、MEDIUM interrupt 和人工恢复完整链路。

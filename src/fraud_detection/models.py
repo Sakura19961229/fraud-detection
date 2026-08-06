@@ -44,6 +44,7 @@ class Transaction(StrictModel):
 class UserProfile(StrictModel):
     user_id: str
     average_amount: Money
+    base_currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
     usual_countries: list[str]
     usual_device_ids: list[str]
     account_age_days: int = Field(ge=0)

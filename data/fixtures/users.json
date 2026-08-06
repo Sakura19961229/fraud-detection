@@ -2,6 +2,7 @@
   {
     "user_id": "user_normal",
     "average_amount": "80.00",
+    "base_currency": "USD",
     "usual_countries": ["US"],
     "usual_device_ids": ["device_known"],
     "account_age_days": 1200
@@ -9,6 +10,7 @@
   {
     "user_id": "user_traveler",
     "average_amount": "150.00",
+    "base_currency": "USD",
     "usual_countries": ["US", "GB", "FR"],
     "usual_device_ids": ["device_traveler"],
     "account_age_days": 820

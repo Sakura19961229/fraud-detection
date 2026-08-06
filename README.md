@@ -1,6 +1,6 @@
 # 信用卡欺诈调查 PoC
 
-这是一个使用 Python、LangChain/LangGraph 和 OpenAI 构建的信用卡欺诈调查概念验证项目。它实现了本地数据工具层（Phase 0）和单一调查 Agent（Phase 1），能够针对一笔新交易收集用户、历史交易、设备和商户证据，并输出结构化风险建议。
+这是一个使用 Python、LangChain/LangGraph 和 OpenAI 构建的信用卡欺诈调查概念验证项目。它已实现本地数据工具层（Phase 0）、单一调查 Agent（Phase 1）和显式、可恢复的 LangGraph 风控工作流（Phase 2）。
 
 > 重要：本项目仅用于概念验证、教学和人工复核建议，不构成真实金融决策，不应直接用于批准或拒绝真实交易。
 
@@ -14,6 +14,9 @@
 - Typer CLI、FastAPI 同步单笔接口和 SSE 实时调查接口。
 - 控制台与轮转文件日志、敏感内容遮蔽、独立 JSONL 调查审计。
 - 6 个内置场景以及 pytest、ruff、mypy 质量门禁。
+- 独立 `/v2` StateGraph：四路并行取数、确定性评分、受约束的 LLM 解释、证据校验和决策路由。
+- MEDIUM 风险通过 LangGraph `interrupt` 进入人工复核，使用 SQLite checkpoint 跨进程恢复。
+- Phase 2 状态查询、待审分页、恢复/重试 JSON API，以及对应的脱敏 SSE API。
 
 ## 架构
 
@@ -31,7 +34,22 @@ JsonFraudRepository
 Versioned JSON fixtures
 ```
 
+```text
+FastAPI /v2
+     |
+Explicit StateGraph + Async SQLite Checkpointer
+     |
+4 parallel Tool nodes -> RiskFactor rules -> deterministic score
+     |                                      |
+LLM narrative -> evidence validation -> LOW/HIGH finalize
+                                      -> MEDIUM interrupt -> human resume
+     |
+workflow_runs / review_decisions + JSONL audits
+```
+
 Agent 负责收集和解释证据并给出 0–100 风险分。风险等级和建议动作由应用层固定映射，模型不能改变阈值。
+
+Phase 2 中规则节点是风险分的唯一来源，LLM 只能生成摘要并引用既有 `factor_id`，不能新增证据或修改分数。LOW/HIGH 自动完成；MEDIUM 必须由人工决定。
 
 ## 环境准备
 
@@ -55,6 +73,10 @@ Copy-Item .env.example .env
 | `LOG_FILE` | `logs/fraud-detection.log` | 轮转日志路径 |
 | `AUDIT_FILE` | `data/audit/investigations.jsonl` | 成功调查审计路径 |
 | `DATA_DIR` | `data/fixtures` | 本地模拟数据目录 |
+| `CHECKPOINT_DB_PATH` | `data/checkpoints/phase2.db` | LangGraph checkpoint 与应用索引 SQLite |
+| `WORKFLOW_AUDIT_FILE` | `data/audit/workflow-events.jsonl` | Phase 2 状态迁移审计 |
+| `WORKFLOW_PAGE_SIZE` | `20` | 默认待审分页大小 |
+| `WORKFLOW_MAX_RETRIES` | `3` | FAILED 工作流最大重试次数 |
 
 真实 `.env`、日志和审计数据已加入 `.gitignore`。不要把 API Key 写入代码、测试或文档。
 
@@ -137,6 +159,38 @@ done
 
 SSE 开始后的上游错误通过 `error` 事件返回，随后发送状态为 `failed` 的 `done`；由于 HTTP 响应头已经发送，此类错误不会再改变 HTTP 状态码。Live 模式缺少 API Key 会在 SSE 开始前返回 HTTP 503。
 
+### Phase 2 API
+
+Phase 2 使用以下独立接口，不改变 `/v1` 行为：
+
+| 方法与路径 | 用途 |
+|---|---|
+| `POST /v2/investigations` | 启动工作流；LOW/HIGH 返回 200，MEDIUM 返回 202 |
+| `GET /v2/investigations/{thread_id}` | 查询脱敏业务状态与最终结果 |
+| `GET /v2/reviews?limit=20&cursor=...` | 稳定游标分页查询待审任务 |
+| `POST /v2/investigations/{thread_id}/resume` | 提交人工审核并恢复 |
+| `POST /v2/investigations/{thread_id}/retry` | 仅重试 FAILED 工作流 |
+
+启动示例：
+
+```powershell
+$body = Get-Content .\transaction.json -Raw
+$pending = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/v2/investigations -ContentType application/json -Body $body
+```
+
+人工批准示例：
+
+```powershell
+$review = @{ action = "APPROVE"; reviewer_id = "reviewer-01"; reason = "已完成电话核验" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v2/investigations/$($pending.thread_id)/resume" -ContentType application/json -Body $review
+```
+
+人工请求支持 `APPROVE`、`REJECT` 和 `OVERRIDE_SCORE`。覆盖分数时必须同时给出 `adjusted_score`（0–100）及 `final_action`（`ALLOW` 或 `BLOCK`）。系统保留原始分、调整分、人工动作、审核人和理由；人工动作允许与调整后的等级不一致。
+
+三个操作都有 SSE 版本：`POST /v2/investigations/stream`、`POST /v2/investigations/{thread_id}/resume/stream` 和 `POST /v2/investigations/{thread_id}/retry/stream`。对外只发布 `workflow_start`、`node_start/node_end`、`tool_start/tool_end`、`score_completed`、`review_required`、`review_resumed`、`response`、`error` 和 `done`，不会发送模型 token、隐藏推理、原始 checkpoint 或完整内部状态。
+
+Phase 2 SQLite 仅适用于本地模拟数据、单进程和单 Uvicorn worker。不得写入真实持卡人数据；多实例生产环境应迁移到 LangGraph 官方 PostgreSQL checkpointer，并补充认证、加密和数据保留策略。
+
 错误语义：
 
 - 422：交易输入不符合模型约束。
@@ -148,6 +202,7 @@ SSE 开始后的上游错误通过 `error` 事件返回，随后发送状态为 
 - 普通日志同时写到控制台和 `LOG_FILE`，按 `LOG_MAX_BYTES` 轮转并保留 `LOG_BACKUP_COUNT` 个备份。
 - 日志包含 investigation ID 和 transaction ID，并遮蔽 API Key、Authorization、Bearer token 和疑似卡号。
 - 每次成功调查向 `AUDIT_FILE` 追加一行完整 JSON。审计文件与普通日志用途分离。
+- Phase 2 的全部状态迁移追加到 `WORKFLOW_AUDIT_FILE`；失败不会写最终调查审计，真正完成后只写一次最终结果。
 - 项目不会记录模型隐藏推理、完整系统提示或 API Key。
 
 ## 测试和质量门禁

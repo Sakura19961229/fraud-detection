@@ -5,6 +5,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .test-tmp/
+.phase2-test-tmp/
 pytest-cache-files-*/
 .mypy_cache/
 .ruff_cache/
@@ -12,6 +13,7 @@ pytest-cache-files-*/
 htmlcov/
 logs/
 data/audit/
+data/checkpoints/
 dist/
 build/
 *.egg-info/
@@ -21,4 +23,3 @@ tmp/
 .claude
 .cursor
 CLAUDE.md
-

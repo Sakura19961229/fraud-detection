@@ -23,4 +23,6 @@ def settings(tmp_path: Path, fixture_dir: Path) -> Settings:
         data_dir=fixture_dir,
         log_file=tmp_path / "logs" / "app.log",
         audit_file=tmp_path / "audit" / "results.jsonl",
+        checkpoint_db_path=tmp_path / "checkpoints" / "phase2.db",
+        workflow_audit_file=tmp_path / "audit" / "workflow-events.jsonl",
     )
