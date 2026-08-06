@@ -1,8 +1,10 @@
 """Deterministic and OpenAI-backed fraud investigator implementations."""
 
 import json
+from collections.abc import AsyncIterator
 from decimal import Decimal
-from typing import Protocol
+from time import perf_counter
+from typing import Any, Literal, Protocol, TypedDict
 
 from langchain.agents import create_agent
 from langchain_core.messages import ToolMessage
@@ -46,6 +48,21 @@ class AssessmentRunner(Protocol):
     model_name: str
 
     def assess(self, transaction: Transaction) -> tuple[AgentAssessment, list[str]]: ...
+
+    def astream_assess(self, transaction: Transaction) -> AsyncIterator["AgentStreamItem"]: ...
+
+
+class AgentStreamItem(TypedDict, total=False):
+    """Internal normalized event emitted by an investigator implementation."""
+
+    type: Literal["tool_start", "tool_end", "assessment"]
+    tool: str
+    run_id: str
+    input: Any
+    output: Any
+    duration_ms: int
+    assessment: AgentAssessment
+    tools_used: list[str]
 
 
 def _evidence(
@@ -280,6 +297,48 @@ class MockFraudInvestigator:
         assessment = AgentAssessment(risk_score=final_score, summary=summary, evidence=evidence)
         return assessment, TOOL_NAMES
 
+    async def astream_assess(self, transaction: Transaction) -> AsyncIterator[AgentStreamItem]:
+        calls: list[tuple[str, dict[str, Any], Any]] = [
+            (
+                "get_user_profile",
+                {"user_id": transaction.user_id},
+                self._repository.get_user_profile(transaction.user_id),
+            ),
+            (
+                "get_recent_transactions",
+                {"user_id": transaction.user_id, "limit": 10},
+                self._repository.get_recent_transactions(transaction.user_id, 10),
+            ),
+            (
+                "check_device",
+                {"device_id": transaction.device_id, "user_id": transaction.user_id},
+                self._repository.get_device(transaction.device_id),
+            ),
+            (
+                "check_merchant",
+                {"merchant_id": transaction.merchant_id},
+                self._repository.get_merchant(transaction.merchant_id),
+            ),
+        ]
+        for index, (tool_name, tool_input, tool_output) in enumerate(calls, start=1):
+            run_id = f"mock-tool-{index}"
+            started = perf_counter()
+            yield {
+                "type": "tool_start",
+                "tool": tool_name,
+                "run_id": run_id,
+                "input": tool_input,
+            }
+            yield {
+                "type": "tool_end",
+                "tool": tool_name,
+                "run_id": run_id,
+                "output": tool_output,
+                "duration_ms": max(0, round((perf_counter() - started) * 1000)),
+            }
+        assessment, tools_used = self.assess(transaction)
+        yield {"type": "assessment", "assessment": assessment, "tools_used": tools_used}
+
 
 class LiveFraudInvestigator:
     """LangChain create_agent implementation backed by OpenAI Responses API."""
@@ -320,6 +379,62 @@ class LiveFraudInvestigator:
             raise
         except Exception as exc:
             raise UpstreamAgentError("OpenAI Agent 调用失败") from exc
+
+    async def astream_assess(self, transaction: Transaction) -> AsyncIterator[AgentStreamItem]:
+        payload = json.dumps(transaction.model_dump(mode="json"), ensure_ascii=False)
+        tools_used: list[str] = []
+        tool_started_at: dict[str, float] = {}
+        assessment: AgentAssessment | None = None
+        try:
+            async for event in self._agent.astream_events(
+                {"messages": [{"role": "user", "content": f"请调查这笔交易：\n{payload}"}]},
+                version="v2",
+            ):
+                event_type = event.get("event")
+                event_name = str(event.get("name", ""))
+                run_id = str(event.get("run_id", ""))
+                event_data = event.get("data", {})
+                if not isinstance(event_data, dict):
+                    event_data = {}
+
+                if event_type == "on_tool_start":
+                    tool_started_at[run_id] = perf_counter()
+                    tools_used.append(event_name)
+                    yield {
+                        "type": "tool_start",
+                        "tool": event_name,
+                        "run_id": run_id,
+                        "input": event_data.get("input"),
+                    }
+                elif event_type == "on_tool_end":
+                    started = tool_started_at.pop(run_id, perf_counter())
+                    yield {
+                        "type": "tool_end",
+                        "tool": event_name,
+                        "run_id": run_id,
+                        "output": event_data.get("output"),
+                        "duration_ms": max(0, round((perf_counter() - started) * 1000)),
+                    }
+                elif event_type == "on_chain_end" and not event.get("parent_ids"):
+                    output = event_data.get("output")
+                    if output is not None and hasattr(output, "value"):
+                        output = output.value
+                    if isinstance(output, dict) and "structured_response" in output:
+                        assessment = AgentAssessment.model_validate(output["structured_response"])
+
+            if assessment is None:
+                raise UpstreamAgentError("Agent 流结束但未返回结构化响应")
+            yield {
+                "type": "assessment",
+                "assessment": assessment,
+                "tools_used": list(dict.fromkeys(tools_used)),
+            }
+        except ConfigurationError:
+            raise
+        except UpstreamAgentError:
+            raise
+        except Exception as exc:
+            raise UpstreamAgentError("OpenAI Agent 流式调用失败") from exc
 
 
 def build_investigator(settings: Settings, repository: FraudRepository) -> AssessmentRunner:

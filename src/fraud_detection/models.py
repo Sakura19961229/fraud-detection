@@ -3,11 +3,19 @@
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Money = Annotated[Decimal, Field(gt=0, max_digits=18, decimal_places=2)]
+StreamEventName = Literal[
+    "investigation_start",
+    "tool_start",
+    "tool_end",
+    "response",
+    "error",
+    "done",
+]
 
 
 class StrictModel(BaseModel):
@@ -125,6 +133,17 @@ class InvestigationResult(StrictModel):
     completed_at: datetime
     duration_ms: int = Field(ge=0)
     disclaimer: str
+
+
+class InvestigationStreamEvent(StrictModel):
+    """Stable public event envelope used by the SSE endpoint."""
+
+    event: StreamEventName
+    sequence: int = Field(ge=1)
+    timestamp: datetime
+    investigation_id: str
+    transaction_id: str
+    data: dict[str, Any] = Field(default_factory=dict)
 
 
 class HealthResponse(StrictModel):

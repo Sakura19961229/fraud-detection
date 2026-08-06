@@ -11,7 +11,7 @@
 - 默认确定性 Mock Agent，开箱即用且不产生 API 费用。
 - Live 模式通过 OpenAI Responses API 调用 `gpt-5.5`。
 - 固定风险策略：0–29 ALLOW、30–69 REVIEW、70–100 BLOCK，均只是建议。
-- Typer CLI 和 FastAPI 同步单笔接口。
+- Typer CLI、FastAPI 同步单笔接口和 SSE 实时调查接口。
 - 控制台与轮转文件日志、敏感内容遮蔽、独立 JSONL 调查审计。
 - 6 个内置场景以及 pytest、ruff、mypy 质量门禁。
 
@@ -116,9 +116,26 @@ uv run uvicorn fraud_detection.api:app --reload
 Invoke-RestMethod http://127.0.0.1:8000/healthz
 ```
 
-调查接口为 `POST /v1/investigations`，请求体使用上面的交易结构。交互式文档位于 `http://127.0.0.1:8000/docs`。
+同步调查接口为 `POST /v1/investigations`，请求体使用上面的交易结构。交互式文档位于 `http://127.0.0.1:8000/docs`。
 
 主要响应字段包括调查 ID、交易 ID、风险分、风险等级、建议动作、中文摘要、证据链、实际调用的工具、模式、模型、耗时和免责声明。
+
+### SSE 流式调查
+
+`POST /v1/investigations/stream` 使用相同请求体，响应类型为 `text/event-stream`。事件顺序为：
+
+```text
+investigation_start
+tool_start
+tool_end
+...（每次工具调用重复）
+response
+done
+```
+
+`response` 的 `data` 是完整 `InvestigationResult`。流式实现不依赖 OpenAI 的 token 事件，而是通过 LangGraph `astream_events(version="v2")` 获取工具生命周期，并在根 Agent 完成时返回完整结构化响应。工具输入输出在发送前会递归转换为 JSON 并进行敏感字段遮蔽。
+
+SSE 开始后的上游错误通过 `error` 事件返回，随后发送状态为 `failed` 的 `done`；由于 HTTP 响应头已经发送，此类错误不会再改变 HTTP 状态码。Live 模式缺少 API Key 会在 SSE 开始前返回 HTTP 503。
 
 错误语义：
 
@@ -155,4 +172,3 @@ uv run mypy src tests
 **为什么 LLM 不直接决定 ALLOW/BLOCK？** PoC 通过固定阈值保持决策策略可预测和可测试。未来生产系统应由规则与机器学习模型承担最终决策。
 
 项目路线和每次迭代状态参见 [PROJECT_PROGRESS.md](PROJECT_PROGRESS.md)。
-
