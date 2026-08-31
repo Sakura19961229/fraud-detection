@@ -7,10 +7,11 @@ from time import perf_counter
 from typing import Any, Literal, Protocol, TypedDict
 
 from langchain.agents import create_agent
+from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import ToolMessage
-from langchain_openai import ChatOpenAI
 
 from fraud_detection.config import Settings
+from fraud_detection.llm import LlmConfigurationError, build_chat_model
 from fraud_detection.models import (
     AgentAssessment,
     Evidence,
@@ -341,25 +342,23 @@ class MockFraudInvestigator:
 
 
 class LiveFraudInvestigator:
-    """LangChain create_agent implementation backed by OpenAI Responses API."""
+    """LangChain agent backed by the configured live LLM provider."""
 
     def __init__(self, settings: Settings, repository: FraudRepository) -> None:
-        if settings.openai_api_key is None:
-            raise ConfigurationError("live 模式需要配置 OPENAI_API_KEY")
-        self.model_name = settings.openai_model
-        model = ChatOpenAI(
-            model=settings.openai_model,
-            api_key=settings.openai_api_key,
-            use_responses_api=True,
-            reasoning_effort=settings.openai_reasoning_effort,
-            timeout=settings.openai_timeout_seconds,
-            max_retries=settings.openai_max_retries,
-        )
+        self.model_name = settings.live_model_name
+        try:
+            model = build_chat_model(settings)
+        except LlmConfigurationError as exc:
+            raise ConfigurationError(str(exc)) from exc
         self._agent = create_agent(
             model=model,
             tools=build_tools(repository),
             system_prompt=SYSTEM_PROMPT,
-            response_format=AgentAssessment,
+            response_format=(
+                AgentAssessment
+                if settings.llm_provider == "openai"
+                else ToolStrategy(AgentAssessment)
+            ),
         )
 
     def assess(self, transaction: Transaction) -> tuple[AgentAssessment, list[str]]:
@@ -378,7 +377,7 @@ class LiveFraudInvestigator:
         except ConfigurationError:
             raise
         except Exception as exc:
-            raise UpstreamAgentError("OpenAI Agent 调用失败") from exc
+            raise UpstreamAgentError(f"{self.model_name} Agent 调用失败") from exc
 
     async def astream_assess(self, transaction: Transaction) -> AsyncIterator[AgentStreamItem]:
         payload = json.dumps(transaction.model_dump(mode="json"), ensure_ascii=False)
@@ -434,7 +433,7 @@ class LiveFraudInvestigator:
         except UpstreamAgentError:
             raise
         except Exception as exc:
-            raise UpstreamAgentError("OpenAI Agent 流式调用失败") from exc
+            raise UpstreamAgentError(f"{self.model_name} Agent 流式调用失败") from exc
 
 
 def build_investigator(settings: Settings, repository: FraudRepository) -> AssessmentRunner:

@@ -85,6 +85,7 @@
 - 实现 Mock/Live 结构化 narrative、`factor_id` 引用校验、30/70 决策路由和 MEDIUM 人工中断。
 - 实现 `AsyncSqliteSaver` checkpoint、工作流索引/审核表、应用重启恢复及 FAILED 同线程重试。
 - 实现 `/v2` JSON/SSE 启动、查询、待审分页、恢复和重试接口，以及状态迁移/最终结果双审计。
+- Live LLM 增加统一供应商配置，可在 OpenAI `gpt-5.5` 与 DeepSeek 模型之间切换，Phase 1/2 共用模型工厂且不静默降级。
 
 ## 当前技术决策与限制
 
@@ -103,6 +104,7 @@
 3. 设计 Phase 3 专家节点边界与证据聚合协议，并比较单工作流和 Multi-Agent 的成本/延迟。
 4. 生产化前将 checkpoint 迁移到 PostgreSQL，并加入认证、加密、并发控制和数据保留/清理策略。
 5. 为真实数据源定义端口适配器、认证方式、延迟预算和脱敏策略。
+6. 配置有效 DeepSeek Key 时执行可选真实 API smoke test，持续验证工具调用及结构化输出兼容性。
 
 ## 迭代记录
 
@@ -132,3 +134,15 @@
 - 新增 Phase 2 自动化测试，覆盖自动决定、中断/恢复、重复恢复冲突、人工动作与等级不一致、重启恢复、失败重试、跨币种、证据引用校验、SSE 契约与四路汇聚顺序。
 - 全量 38 项 pytest 回归测试通过；ruff check、ruff format check 和 mypy 质量门槛通过。
 - 已使用真实 `gpt-5.5` 验证 Phase 2 结构化解释、MEDIUM interrupt 和人工恢复完整链路。
+
+### 2026-08-31 — OpenAI / DeepSeek 可配置切换
+
+- 新增 `LLM_PROVIDER=openai|deepseek` 及 DeepSeek Key、模型、Base URL、超时和重试配置。
+- 抽取统一 ChatModel 工厂；OpenAI 保持 Responses API 与 reasoning effort，DeepSeek 使用 OpenAI-compatible Chat Completions。
+- Phase 1 DeepSeek 结构化结果使用 ToolStrategy，Phase 2 使用 function calling；两者均保持原有工具、评分和审计边界。
+- 所选供应商缺少 Key 时明确返回 503，不回退到另一供应商或 Mock；健康检查返回当前所选模型。
+- 增加供应商参数、Key 校验、DeepSeek API 错误路径测试及可选真实 Tool Calling smoke test，并同步更新配置样例与 README。
+- 40 项不产生 API 费用的离线回归测试通过；3 项 OpenAI Live smoke test 独立保留，当前环境 Key 无效时不计入离线门槛。
+- DeepSeek Live smoke test 的启用条件复用项目 Settings，支持从 `.env` 或系统环境变量安全读取 Key，不输出密钥内容。
+- 已真实调用 `deepseek-v4-pro` 完成 Phase 1 Tool Calling 与结构化调查 smoke test；当前 Key 无权访问 `deepseek-v4-flash`，需在 `.env` 中选择获授权模型。
+- 已真实调用 `deepseek-v4-pro` 完成 Phase 2 验证：确定性评分后成功生成结构化 narrative，全部 evidence 引用均通过 `factor_id` 校验，MEDIUM 工作流成功 interrupt 并以同一 `thread_id` 经人工 APPROVE 恢复为 COMPLETED。

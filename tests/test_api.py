@@ -40,6 +40,26 @@ def test_live_without_key_is_503(settings: Settings, repository: JsonFraudReposi
     assert response.status_code == 503
 
 
+def test_deepseek_live_without_key_is_503(
+    settings: Settings, repository: JsonFraudRepository
+) -> None:
+    live = Settings(
+        **{
+            **settings.model_dump(),
+            "agent_mode": "live",
+            "llm_provider": "deepseek",
+            "deepseek_api_key": None,
+        }
+    )
+    client = TestClient(create_app(live))
+    assert client.get("/healthz").json()["model"] == "deepseek-v4-pro"
+    scenario = repository.get_scenario("normal_daily")
+    assert scenario is not None
+    response = client.post("/v1/investigations", json=scenario.transaction.model_dump(mode="json"))
+    assert response.status_code == 503
+    assert "DEEPSEEK_API_KEY" in response.json()["detail"]
+
+
 class FailingRunner:
     model_name = "failing-test-model"
 

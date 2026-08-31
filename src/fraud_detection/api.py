@@ -60,7 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/healthz", response_model=HealthResponse)
     def health() -> HealthResponse:
         model = (
-            active_settings.openai_model
+            active_settings.live_model_name
             if active_settings.agent_mode == "live"
             else "deterministic-mock-v1"
         )

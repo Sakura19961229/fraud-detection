@@ -19,11 +19,17 @@ class Settings(BaseSettings):
     )
 
     agent_mode: Literal["mock", "live"] = "mock"
+    llm_provider: Literal["openai", "deepseek"] = "openai"
     openai_api_key: SecretStr | None = None
     openai_model: str = "gpt-5.5"
     openai_reasoning_effort: Literal["none", "low", "medium", "high", "xhigh"] = "medium"
     openai_timeout_seconds: float = Field(default=60.0, gt=0)
     openai_max_retries: int = Field(default=2, ge=0, le=10)
+    deepseek_api_key: SecretStr | None = None
+    deepseek_model: str = "deepseek-v4-pro"
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_timeout_seconds: float = Field(default=60.0, gt=0)
+    deepseek_max_retries: int = Field(default=2, ge=0, le=10)
 
     log_level: str = "INFO"
     log_file: Path = Path("logs/fraud-detection.log")
@@ -38,10 +44,16 @@ class Settings(BaseSettings):
     workflow_max_retries: int = Field(default=3, ge=0, le=20)
 
     @model_validator(mode="after")
-    def normalize_empty_key(self) -> "Settings":
-        if self.openai_api_key is not None and not self.openai_api_key.get_secret_value().strip():
-            self.openai_api_key = None
+    def normalize_empty_keys(self) -> "Settings":
+        for field_name in ("openai_api_key", "deepseek_api_key"):
+            value = getattr(self, field_name)
+            if value is not None and not value.get_secret_value().strip():
+                setattr(self, field_name, None)
         return self
+
+    @property
+    def live_model_name(self) -> str:
+        return self.openai_model if self.llm_provider == "openai" else self.deepseek_model
 
 
 @lru_cache(maxsize=1)

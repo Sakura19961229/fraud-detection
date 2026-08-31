@@ -9,7 +9,7 @@
 - 4 个只读 LangChain Tools：用户画像、近期交易、设备风险、商户风险。
 - 基于 LangChain `create_agent`、运行于 LangGraph runtime 的单 Agent 调查流程。
 - 默认确定性 Mock Agent，开箱即用且不产生 API 费用。
-- Live 模式通过 OpenAI Responses API 调用 `gpt-5.5`。
+- Live 模式可通过配置选择 OpenAI `gpt-5.5` 或 DeepSeek `deepseek-v4-pro`。
 - 固定风险策略：0–29 ALLOW、30–69 REVIEW、70–100 BLOCK，均只是建议。
 - Typer CLI、FastAPI 同步单笔接口和 SSE 实时调查接口。
 - 控制台与轮转文件日志、敏感内容遮蔽、独立 JSONL 调查审计。
@@ -65,10 +65,15 @@ Copy-Item .env.example .env
 | 配置 | 默认值 | 说明 |
 |---|---|---|
 | `AGENT_MODE` | `mock` | `mock` 或 `live` |
-| `OPENAI_API_KEY` | 空 | 只在 live 模式要求 |
-| `OPENAI_MODEL` | `gpt-5.5` | Live 模式模型 |
+| `LLM_PROVIDER` | `openai` | Live 模式供应商：`openai` 或 `deepseek` |
+| `OPENAI_API_KEY` | 空 | OpenAI Live 模式要求 |
+| `OPENAI_MODEL` | `gpt-5.5` | OpenAI 模型 |
 | `OPENAI_REASONING_EFFORT` | `medium` | 模型推理强度 |
 | `OPENAI_TIMEOUT_SECONDS` | `60` | 单次模型调用超时 |
+| `DEEPSEEK_API_KEY` | 空 | DeepSeek Live 模式要求 |
+| `DEEPSEEK_MODEL` | `deepseek-v4-pro` | DeepSeek 模型，可按账号可用模型覆盖 |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | DeepSeek OpenAI 兼容 API 地址 |
+| `DEEPSEEK_TIMEOUT_SECONDS` | `60` | DeepSeek 单次调用超时 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_FILE` | `logs/fraud-detection.log` | 轮转日志路径 |
 | `AUDIT_FILE` | `data/audit/investigations.jsonl` | 成功调查审计路径 |
@@ -79,6 +84,29 @@ Copy-Item .env.example .env
 | `WORKFLOW_MAX_RETRIES` | `3` | FAILED 工作流最大重试次数 |
 
 真实 `.env`、日志和审计数据已加入 `.gitignore`。不要把 API Key 写入代码、测试或文档。
+
+OpenAI Live 模式：
+
+```dotenv
+AGENT_MODE=live
+LLM_PROVIDER=openai
+OPENAI_API_KEY=your-key
+OPENAI_MODEL=gpt-5.5
+```
+
+DeepSeek Live 模式：
+
+```dotenv
+AGENT_MODE=live
+LLM_PROVIDER=deepseek
+DEEPSEEK_API_KEY=your-key
+DEEPSEEK_MODEL=deepseek-v4-pro
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+```
+
+供应商不会自动降级或切换：所选供应商缺少 Key 时返回 503，调用失败时返回 502。OpenAI 使用 Responses API；DeepSeek 使用 OpenAI-compatible Chat Completions。Phase 1 与 Phase 2 共用同一供应商配置。
+
+DeepSeek 的 Base URL、模型能力和 Tool Calls 以其[官方模型文档](https://api-docs.deepseek.com/quick_start/pricing/)与[官方 Tool Calls 文档](https://api-docs.deepseek.com/guides/tool_calls/)为准。
 
 ## CLI 使用
 
@@ -194,7 +222,7 @@ Phase 2 SQLite 仅适用于本地模拟数据、单进程和单 Uvicorn worker�
 错误语义：
 
 - 422：交易输入不符合模型约束。
-- 503：Live 模式缺少必要配置，例如 `OPENAI_API_KEY`。
+- 503：Live 模式缺少所选供应商的必要配置，例如 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`。
 - 502：OpenAI 调用超时或失败；系统不会伪造成功结果。
 
 ## 日志与审计
@@ -214,7 +242,7 @@ uv run ruff format --check .
 uv run mypy src tests
 ```
 
-如果进程环境中存在 `OPENAI_API_KEY`，pytest 会额外运行一笔 `gpt-5.5` Live smoke test；否则该测试自动跳过。
+如果进程环境中存在相应 API Key，pytest 可额外运行 OpenAI 或 DeepSeek Live smoke test；否则自动跳过。DeepSeek Live 测试分别覆盖 Phase 1 Tool Calling，以及 Phase 2 结构化 narrative、`factor_id` 校验、MEDIUM interrupt 和人工 resume。默认离线测试不会产生 API 费用。
 
 ## 常见问题
 

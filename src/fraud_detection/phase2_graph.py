@@ -5,12 +5,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol, TypedDict
 
-from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from fraud_detection.agent import ConfigurationError
 from fraud_detection.config import Settings
+from fraud_detection.llm import LlmConfigurationError, build_chat_model
 from fraud_detection.models import (
     DeviceRecord,
     MerchantRecord,
@@ -113,18 +113,17 @@ class MockNarrativeGenerator:
 
 class LiveNarrativeGenerator:
     def __init__(self, settings: Settings) -> None:
-        if settings.openai_api_key is None:
-            raise ConfigurationError("live 模式需要配置 OPENAI_API_KEY")
-        self.model_name = settings.openai_model
-        model = ChatOpenAI(
-            model=settings.openai_model,
-            api_key=settings.openai_api_key,
-            use_responses_api=True,
-            reasoning_effort=settings.openai_reasoning_effort,
-            timeout=settings.openai_timeout_seconds,
-            max_retries=settings.openai_max_retries,
-        )
-        self._model = model.with_structured_output(InvestigationNarrative, method="json_schema")
+        self.model_name = settings.live_model_name
+        try:
+            model = build_chat_model(settings)
+        except LlmConfigurationError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        if settings.llm_provider == "openai":
+            self._model = model.with_structured_output(InvestigationNarrative, method="json_schema")
+        else:
+            self._model = model.with_structured_output(
+                InvestigationNarrative, method="function_calling"
+            )
 
     async def generate(
         self,

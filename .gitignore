@@ -6,6 +6,9 @@ __pycache__/
 .pytest_cache/
 .test-tmp/
 .phase2-test-tmp/
+.provider-test-tmp*/
+.deepseek-smoke-tmp*/
+.deepseek-phase2-smoke-tmp*/
 pytest-cache-files-*/
 .mypy_cache/
 .ruff_cache/
