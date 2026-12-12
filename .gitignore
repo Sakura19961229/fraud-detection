@@ -26,3 +26,5 @@ tmp/
 .claude
 .cursor
 CLAUDE.md
+
+.DS_Store
