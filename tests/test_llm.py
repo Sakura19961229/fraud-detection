@@ -37,12 +37,45 @@ def test_deepseek_provider_uses_compatible_api(monkeypatch: pytest.MonkeyPatch) 
     assert model.kwargs["model"] == "deepseek-reasoner"
     assert model.kwargs["base_url"] == "https://example.deepseek.test"
     assert model.kwargs["use_responses_api"] is False
-    assert "reasoning_effort" not in model.kwargs
+    assert model.kwargs["reasoning_effort"] is None
+    assert model.kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+def test_deepseek_thinking_mode_passes_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fraud_detection.llm.ChatOpenAI", FakeChatOpenAI)
+    settings = Settings(
+        llm_provider="deepseek",
+        deepseek_api_key=SecretStr("deepseek-key"),
+        deepseek_thinking="enabled",
+        deepseek_reasoning_effort="max",
+    )
+    model = build_chat_model(settings)
+    assert isinstance(model, FakeChatOpenAI)
+    assert model.kwargs["model"] == "deepseek-flash"
+    assert model.kwargs["base_url"] == "https://api.deepseek.com"
+    assert model.kwargs["reasoning_effort"] == "max"
+    assert model.kwargs["extra_body"] == {"thinking": {"type": "enabled"}}
+
+
+def test_config_json_overrides_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        '{"llm_provider": "deepseek", "deepseek_model": "deepseek-flash",'
+        ' "deepseek_base_url": "https://proxy.example.test/v1", "deepseek_api_key": "k"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("fraud_detection.config.CONFIG_FILE", config_file)
+    settings = Settings()
+    assert settings.llm_provider == "deepseek"
+    assert settings.deepseek_base_url == "https://proxy.example.test/v1"
+    assert settings.deepseek_api_key is not None
+    assert settings.deepseek_api_key.get_secret_value() == "k"
+    assert Settings(deepseek_model="override").deepseek_model == "override"
 
 
 @pytest.mark.parametrize(
     ("provider", "message"),
-    [("openai", "OPENAI_API_KEY"), ("deepseek", "DEEPSEEK_API_KEY")],
+    [("openai", "openai_api_key"), ("deepseek", "deepseek_api_key")],
 )
 def test_selected_provider_requires_its_own_key(
     provider: Literal["openai", "deepseek"], message: str

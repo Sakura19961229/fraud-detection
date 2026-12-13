@@ -31,7 +31,7 @@ from fraud_detection.phase2_service import (
     Phase2Service,
     WorkflowRetryLimitError,
 )
-from fraud_detection.repositories import JsonFraudRepository
+from fraud_detection.repositories import build_repository
 from fraud_detection.service import InvestigationService
 from fraud_detection.workflow_store import WorkflowConflictError, WorkflowNotFoundError
 
@@ -39,7 +39,7 @@ from fraud_detection.workflow_store import WorkflowConflictError, WorkflowNotFou
 def create_app(settings: Settings | None = None) -> FastAPI:
     active_settings = settings or get_settings()
     setup_logging(active_settings)
-    repository = JsonFraudRepository(active_settings.data_dir)
+    repository = build_repository(active_settings)
     service = InvestigationService(active_settings, repository)
     phase2_service = Phase2Service(active_settings, repository)
 

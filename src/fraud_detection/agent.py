@@ -31,6 +31,7 @@ TOOL_NAMES = [
 
 SYSTEM_PROMPT = """你是一名信用卡欺诈调查员。你必须主动调用相关工具收集证据后再评估交易。
 只允许引用交易输入和工具返回的事实，不得补造数据。区分风险证据、反向证据和数据缺失；
+查询历史交易时必须把被调查交易的 occurred_at 作为 before 参数，避免看到未来数据。
 数据不足时必须明确说明并降低结论确定性。输出中文摘要和中文证据描述，不输出隐藏思维过程。
 risk_score 必须是 0 到 100 的整数。最终风险等级和动作由应用层固定规则计算，你不要生成它们。
 这是 PoC 调查建议，不是真实金融决策。
@@ -94,7 +95,9 @@ class MockFraudInvestigator:
         score = 5
         evidence: list[Evidence] = []
         profile = self._repository.get_user_profile(transaction.user_id)
-        history = self._repository.get_recent_transactions(transaction.user_id, 10)
+        history = self._repository.get_recent_transactions(
+            transaction.user_id, 10, transaction.occurred_at
+        )
         device = self._repository.get_device(transaction.device_id)
         merchant = self._repository.get_merchant(transaction.merchant_id)
 
@@ -307,8 +310,14 @@ class MockFraudInvestigator:
             ),
             (
                 "get_recent_transactions",
-                {"user_id": transaction.user_id, "limit": 10},
-                self._repository.get_recent_transactions(transaction.user_id, 10),
+                {
+                    "user_id": transaction.user_id,
+                    "limit": 10,
+                    "before": transaction.occurred_at.isoformat(),
+                },
+                self._repository.get_recent_transactions(
+                    transaction.user_id, 10, transaction.occurred_at
+                ),
             ),
             (
                 "check_device",

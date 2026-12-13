@@ -9,7 +9,7 @@
 - 4 个只读 LangChain Tools：用户画像、近期交易、设备风险、商户风险。
 - 基于 LangChain `create_agent`、运行于 LangGraph runtime 的单 Agent 调查流程。
 - 默认确定性 Mock Agent，开箱即用且不产生 API 费用。
-- Live 模式可通过配置选择 OpenAI `gpt-5.5` 或 DeepSeek `deepseek-v4-pro`。
+- Live 模式可通过配置选择 OpenAI `gpt-5.5` 或 DeepSeek `deepseek-flash`。
 - 固定风险策略：0–29 ALLOW、30–69 REVIEW、70–100 BLOCK，均只是建议。
 - Typer CLI、FastAPI 同步单笔接口和 SSE 实时调查接口。
 - 控制台与轮转文件日志、敏感内容遮蔽、独立 JSONL 调查审计。
@@ -65,15 +65,10 @@ Copy-Item .env.example .env
 | 配置 | 默认值 | 说明 |
 |---|---|---|
 | `AGENT_MODE` | `mock` | `mock` 或 `live` |
-| `LLM_PROVIDER` | `openai` | Live 模式供应商：`openai` 或 `deepseek` |
 | `OPENAI_API_KEY` | 空 | OpenAI Live 模式要求 |
 | `OPENAI_MODEL` | `gpt-5.5` | OpenAI 模型 |
 | `OPENAI_REASONING_EFFORT` | `medium` | 模型推理强度 |
 | `OPENAI_TIMEOUT_SECONDS` | `60` | 单次模型调用超时 |
-| `DEEPSEEK_API_KEY` | 空 | DeepSeek Live 模式要求 |
-| `DEEPSEEK_MODEL` | `deepseek-v4-pro` | DeepSeek 模型，可按账号可用模型覆盖 |
-| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | DeepSeek OpenAI 兼容 API 地址 |
-| `DEEPSEEK_TIMEOUT_SECONDS` | `60` | DeepSeek 单次调用超时 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 | `LOG_FILE` | `logs/fraud-detection.log` | 轮转日志路径 |
 | `AUDIT_FILE` | `data/audit/investigations.jsonl` | 成功调查审计路径 |
@@ -94,19 +89,49 @@ OPENAI_API_KEY=your-key
 OPENAI_MODEL=gpt-5.5
 ```
 
-DeepSeek Live 模式：
+DeepSeek Live 模式写在项目根目录的 `config.json`（已加入 `.gitignore`，可从 `config.example.json` 复制）：
 
-```dotenv
-AGENT_MODE=live
-LLM_PROVIDER=deepseek
-DEEPSEEK_API_KEY=your-key
-DEEPSEEK_MODEL=deepseek-v4-pro
-DEEPSEEK_BASE_URL=https://api.deepseek.com
+```json
+{
+  "agent_mode": "live",
+  "llm_provider": "deepseek",
+  "deepseek_api_key": "your-key",
+  "deepseek_base_url": "https://api.deepseek.com",
+  "deepseek_model": "deepseek-flash",
+  "deepseek_thinking": "disabled",
+  "deepseek_reasoning_effort": "high"
+}
 ```
+
+- 使用第三方转发的 Key 时，把 `deepseek_base_url` 改成服务商提供的 OpenAI 兼容地址。
+- `config.json` 优先级高于环境变量和 `.env`；键名与 `Settings` 字段同名，其他配置项也可以写在这里。
+- `deepseek_thinking` 默认 `disabled`：DeepSeek 思考模式下多轮 Tool Calling 需要回传 `reasoning_content`，LangChain 的 Chat Completions 客户端不会回传，开启后 Phase 1 工具调用可能失败。开启时 `deepseek_reasoning_effort` 才生效（可填 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`，服务端分别映射到 low/high/max 三档）。
 
 供应商不会自动降级或切换：所选供应商缺少 Key 时返回 503，调用失败时返回 502。OpenAI 使用 Responses API；DeepSeek 使用 OpenAI-compatible Chat Completions。Phase 1 与 Phase 2 共用同一供应商配置。
 
 DeepSeek 的 Base URL、模型能力和 Tool Calls 以其[官方模型文档](https://api-docs.deepseek.com/quick_start/pricing/)与[官方 Tool Calls 文档](https://api-docs.deepseek.com/guides/tool_calls/)为准。
+
+## 数据集
+
+默认的 `json` 数据源只有 `data/fixtures` 中的少量演示记录，用于离线测试。真实规模的数据来自 [Sparkov 模拟信用卡交易数据集](https://huggingface.co/datasets/santosh3110/credit_card_fraud_transactions)（CC0，原始来源为 Kaggle `kartik2112/fraud-detection`），构建为本地 SQLite：
+
+```bash
+mkdir -p data/raw/sparkov
+# 下载 credit_card_fraud_transactions.zip 到 data/raw/sparkov/ 并解压
+uv run fraud-detection data build --source data/raw/sparkov/credit_card_fraud_transactions.csv
+uv run fraud-detection data stats
+```
+
+然后在 `config.json` 中设置 `"data_backend": "sqlite"`（`fraud_db_path` 默认 `data/fraud.db`）。
+
+构建规则：
+
+- 默认按种子抽样 300 名用户；以 `2019-10-01` 为界切分 `history`（建画像、算统计）与 `replay`（待调查的“新交易”）。
+- 删除姓名、街道、职业等个人字段；用户以姓名+生日+邮编的哈希标识（该镜像的卡号经过 Excel 精度截断，不能作主键）。
+- Sparkov 没有设备和 IP 国家，构建器用固定种子叠加合成层：用户自有设备、欺诈团伙共享设备池、境外 IP；把 Sparkov 欺诈片段标注为 `stolen_card` / `account_takeover`，并在部分盗号前注入 `card_testing_probe` 小额试卡交易。
+- 同时注入看似可疑但合法的误报陷阱：`legit_new_device`、`legit_shared_device`、`legit_travel`。
+- 用户画像只用 history 中已确认合法的交易计算（防止欺诈交易污染基线）；设备关联用户、商户欺诈率也只用 history 计算；`get_recent_transactions` 通过 `before` 参数只返回被调查交易之前的记录，回放时不会看到“未来数据”。
+- 内置 7 个 `replay_*` 场景，覆盖每种欺诈模式和误报陷阱，可用 `uv run fraud-detection scenarios` 查看。
 
 ## CLI 使用
 
@@ -222,7 +247,7 @@ Phase 2 SQLite 仅适用于本地模拟数据、单进程和单 Uvicorn worker�
 错误语义：
 
 - 422：交易输入不符合模型约束。
-- 503：Live 模式缺少所选供应商的必要配置，例如 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`。
+- 503：Live 模式缺少所选供应商的必要配置，例如 `openai_api_key` 或 `deepseek_api_key`。
 - 502：OpenAI 调用超时或失败；系统不会伪造成功结果。
 
 ## 日志与审计

@@ -48,6 +48,11 @@ class UserProfile(StrictModel):
     usual_countries: list[str]
     usual_device_ids: list[str]
     account_age_days: int = Field(ge=0)
+    amount_p95: Money | None = None
+    usual_categories: list[str] = Field(default_factory=list)
+    txn_count: int = Field(default=0, ge=0)
+    profile_version: int = Field(default=1, ge=1)
+    as_of: datetime | None = None
 
 
 class HistoricalTransaction(StrictModel):
@@ -59,6 +64,7 @@ class HistoricalTransaction(StrictModel):
     country: str
     device_id: str
     occurred_at: datetime
+    merchant_category: str | None = None
 
 
 class DeviceRecord(StrictModel):

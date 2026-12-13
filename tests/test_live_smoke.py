@@ -16,6 +16,7 @@ def test_live_gpt_5_5_smoke(tmp_path: Path) -> None:
     settings = Settings(
         agent_mode="live",
         openai_model="gpt-5.5",
+        data_backend="json",
         data_dir=Path("data/fixtures"),
         audit_file=tmp_path / "live-audit.jsonl",
         log_file=tmp_path / "live.log",
@@ -34,6 +35,7 @@ def test_live_gpt_5_5_sse_smoke(tmp_path: Path) -> None:
     settings = Settings(
         agent_mode="live",
         openai_model="gpt-5.5",
+        data_backend="json",
         data_dir=Path("data/fixtures"),
         audit_file=tmp_path / "live-stream-audit.jsonl",
         log_file=tmp_path / "live-stream.log",
@@ -62,6 +64,7 @@ def test_live_gpt_5_5_phase2_interrupt_resume_smoke(tmp_path: Path) -> None:
     settings = Settings(
         agent_mode="live",
         openai_model="gpt-5.5",
+        data_backend="json",
         data_dir=Path("data/fixtures"),
         audit_file=tmp_path / "live-phase2-audit.jsonl",
         workflow_audit_file=tmp_path / "live-phase2-workflow.jsonl",
@@ -92,12 +95,13 @@ def test_live_gpt_5_5_phase2_interrupt_resume_smoke(tmp_path: Path) -> None:
 
 @pytest.mark.live
 @pytest.mark.skipif(
-    Settings().deepseek_api_key is None, reason="DEEPSEEK_API_KEY is not configured"
+    Settings().deepseek_api_key is None, reason="deepseek_api_key is not configured"
 )
 def test_live_deepseek_tool_calling_smoke(tmp_path: Path) -> None:
     settings = Settings(
         agent_mode="live",
         llm_provider="deepseek",
+        data_backend="json",
         data_dir=Path("data/fixtures"),
         audit_file=tmp_path / "live-deepseek-audit.jsonl",
         log_file=tmp_path / "live-deepseek.log",
@@ -112,12 +116,13 @@ def test_live_deepseek_tool_calling_smoke(tmp_path: Path) -> None:
 
 @pytest.mark.live
 @pytest.mark.skipif(
-    Settings().deepseek_api_key is None, reason="DEEPSEEK_API_KEY is not configured"
+    Settings().deepseek_api_key is None, reason="deepseek_api_key is not configured"
 )
 def test_live_deepseek_phase2_interrupt_resume_smoke(tmp_path: Path) -> None:
     settings = Settings(
         agent_mode="live",
         llm_provider="deepseek",
+        data_backend="json",
         data_dir=Path("data/fixtures"),
         audit_file=tmp_path / "live-deepseek-phase2-audit.jsonl",
         workflow_audit_file=tmp_path / "live-deepseek-phase2-workflow.jsonl",

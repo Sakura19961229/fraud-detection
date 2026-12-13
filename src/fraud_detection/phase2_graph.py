@@ -403,7 +403,11 @@ def build_phase2_graph(
     async def collect_recent_transactions(state: FraudState) -> FraudState:
         transaction = Transaction.model_validate(state["transaction"])
         result = await tools["get_recent_transactions"].ainvoke(
-            {"user_id": transaction.user_id, "limit": 10}
+            {
+                "user_id": transaction.user_id,
+                "limit": 10,
+                "before": transaction.occurred_at.isoformat(),
+            }
         )
         return {"transactions_lookup": result}
 

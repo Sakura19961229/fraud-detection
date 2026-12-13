@@ -6,6 +6,13 @@ from fraud_detection.config import Settings
 from fraud_detection.repositories import JsonFraudRepository
 
 
+@pytest.fixture(autouse=True)
+def isolate_config_json(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline tests must not read the developer's local config.json."""
+    if request.node.get_closest_marker("live") is None:
+        monkeypatch.setattr("fraud_detection.config.CONFIG_FILE", Path("nonexistent-config.json"))
+
+
 @pytest.fixture
 def fixture_dir() -> Path:
     return Path("data/fixtures")

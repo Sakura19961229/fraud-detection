@@ -1,4 +1,5 @@
 .env
+config.json
 .venv/
 .uv-cache/
 __pycache__/
@@ -28,3 +29,6 @@ tmp/
 CLAUDE.md
 
 .DS_Store
+data/raw/
+data/*.db
+data/*.db.tmp

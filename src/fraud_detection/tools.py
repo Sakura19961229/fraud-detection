@@ -1,5 +1,6 @@
 """LangChain tools exposing the Phase 0 data layer."""
 
+from datetime import UTC, datetime
 from typing import Any
 
 from langchain_core.tools import BaseTool, tool
@@ -19,10 +20,18 @@ def build_tools(repository: FraudRepository) -> list[BaseTool]:
         }
 
     @tool
-    def get_recent_transactions(user_id: str, limit: int = 10) -> dict[str, Any]:
-        """查询用户最近的历史交易，用于判断金额和地理位置偏移。"""
+    def get_recent_transactions(
+        user_id: str, limit: int = 10, before: str | None = None
+    ) -> dict[str, Any]:
+        """查询用户最近的历史交易，用于判断金额和地理位置偏移。
+
+        before 传入当前被调查交易的 occurred_at（ISO 8601），只返回该时间之前的交易。
+        """
         bounded_limit = max(1, min(limit, 50))
-        records = repository.get_recent_transactions(user_id, bounded_limit)
+        cutoff = datetime.fromisoformat(before) if before else None
+        if cutoff is not None and cutoff.tzinfo is None:
+            cutoff = cutoff.replace(tzinfo=UTC)
+        records = repository.get_recent_transactions(user_id, bounded_limit, cutoff)
         return {
             "found": bool(records),
             "data": [record.model_dump(mode="json") for record in records],

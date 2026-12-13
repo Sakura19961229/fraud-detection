@@ -52,12 +52,12 @@ def test_deepseek_live_without_key_is_503(
         }
     )
     client = TestClient(create_app(live))
-    assert client.get("/healthz").json()["model"] == "deepseek-v4-pro"
+    assert client.get("/healthz").json()["model"] == "deepseek-flash"
     scenario = repository.get_scenario("normal_daily")
     assert scenario is not None
     response = client.post("/v1/investigations", json=scenario.transaction.model_dump(mode="json"))
     assert response.status_code == 503
-    assert "DEEPSEEK_API_KEY" in response.json()["detail"]
+    assert "deepseek_api_key" in response.json()["detail"]
 
 
 class FailingRunner:

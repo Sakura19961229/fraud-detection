@@ -57,6 +57,30 @@ class WorkflowStore:
                     reviewed_at TEXT NOT NULL,
                     FOREIGN KEY(thread_id) REFERENCES workflow_runs(thread_id)
                 );
+                -- Reserved for the feedback loop: a reviewer's decision is not ground truth;
+                -- confirmed_label arrives later (e.g. chargeback) and is filled separately.
+                CREATE TABLE IF NOT EXISTS feedback (
+                    transaction_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    review_decision TEXT,
+                    reviewer_id TEXT,
+                    reviewed_at TEXT,
+                    confirmed_label INTEGER,
+                    label_source TEXT,
+                    label_confirmed_at TEXT
+                );
+                -- Transactional outbox consumed by background memory workers.
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    aggregate_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    processed_at TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_pending
+                    ON events(processed_at, id);
                 """
             )
             await connection.commit()

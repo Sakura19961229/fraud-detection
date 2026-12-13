@@ -1,110 +1,93 @@
 # 信用卡欺诈调查项目规划与进度
 
-## 项目背景
+## 项目目标
 
-系统接收一笔新信用卡交易，利用用户历史交易、商业数据和其他可用证据判断是否存在欺诈风险。长期目标不是让 LLM 直接猜测欺诈，而是形成“数据查询、证据链、受控工作流、确定性评分、人工反馈”的可审计风控调查系统。
+把本项目打造成可用、有亮点的 Agent 求职作品（目标岗位：Agent 开发工程师、AI 应用工程师），计划一周内完成（2026-12-13 起）。
 
-当前项目是本地 PoC。所有 ALLOW、REVIEW、BLOCK 均为调查建议，不构成真实金融决策。
+核心定位：**LLM 负责调查与解释，分数与决策由确定性逻辑给出，全程可审计、可评估、可人工介入。** 所有 ALLOW/OTP/BLOCK/REVIEW 均为调查建议，不构成真实金融决策。
 
-## 总体规划
+## 设计原则
 
-| 阶段 | 目标 | 主要交付物 | 状态 |
-|---|---|---|---|
-| Phase 0 | 建立 Agent 可查询的数据基础 | 领域模型、本地夹具、仓储接口、4 个 Tools | 已完成 |
-| Phase 1 | 跑通单 Agent 工具调查 | Mock/Live Investigator、结构化结果、CLI、API、日志审计 | 已完成 |
-| Phase 2 | 引入显式受控工作流 | StateGraph、调查/评分/决策节点、人工复核节点 | 已完成 |
-| Phase 3 | 拆分领域专家 | 行为、设备、地理、商户 Agent 与证据聚合 | 未开始 |
-| Phase 4 | 利用非结构化数据 | 案例/投诉文档、检索、RAG Tool、引用来源 | 未开始 |
-| Phase 5 | 引入风险模型 | 特征层、ML 欺诈概率、规则/ML/LLM 融合 | 未开始 |
-| Phase 6 | 生产化闭环 | 消息流、真实存储、认证、监控、反馈与评估 | 未开始 |
+- 分数只来自规则（及后续可选 ML）公式，LLM 不打分、不拍板；LLM 自报的置信度不参与计算，置信度用证据覆盖率表示。
+- Agent 输出的每条发现都必须引用真实的工具调用结果，引用校验失败即视为失败。
+- 所有统计与查询都按交易发生时间点进行，评估时不能看到未来数据。
+- 配置错误不静默降级（部署问题直接报错）；运行时 LLM 超时/失败则降级为纯规则结论并转人工（可用性问题）。
+- 控制复杂度：能用确定性工具算的不交给 LLM；不引入生产级中间件。
 
-## 各阶段验收目标
+## 目标架构
 
-### Phase 0：基础数据准备
+```text
+交易 → 网关（API Key / Pydantic 归一化 / transaction_id 幂等）
+     → 路由（硬规则，后续可加 ML 概率）── 低风险 → 秒级放行
+                                     └─ 黑名单 / 高危 → 秒级拦截
+     ↓ 灰区（先返回 PENDING，进入准实时调查段）
+  Orchestrator（最多 2 轮：派发 → 汇总 → 证据覆盖率够不够？）
+     ├─ 行为/金额 Agent ─┐  每个子 Agent 最多 3 次工具调用，
+     ├─ 地理 Agent       │  LLM 只选择下钻工具并输出带引用的结构化发现
+     ├─ 设备与关联 Agent │
+     └─ 商户 Agent      ─┘
+     ↓
+  评分融合（公式）→ Critic（只审证据链，单向棘轮：只能升级为转人工，不改分）
+     ↓
+  决策：放行 / 加验 OTP（interrupt）/ 拒绝 / 转人工（interrupt）
+     ↓
+  feedback 表 → 离线评估与阈值建议（闭环）
+  ┄ 加分项：outbox events → 后台 worker → 长期记忆（画像刷新、欺诈模式库）
+  全程：SSE 事件 + Langfuse 追踪 + JSONL 审计 + 超时降级
+```
 
-- 交易、用户、历史交易、设备、商户和证据均有严格类型约束。
-- 金额使用十进制定点，交易时间必须带时区。
-- 本地 JSON 数据通过可替换仓储接口访问。
-- 4 个只读 LangChain Tools 能返回数据或明确的缺失状态。
-- 6 个内置场景覆盖低、中、高风险。
+同步段（网关 + 路由）应在毫秒级完成；多 Agent 调查是秒级到分钟级的准实时段，不放进刷卡授权链路。
 
-### Phase 1：单 Agent + Tool Calling
+## 一周计划
 
-- Mock 模式无需 API Key 即可完整运行且结果稳定。
-- Live 模式使用 `gpt-5.5`、OpenAI Responses API、LangChain `create_agent` 和 LangGraph runtime。
-- Agent 输出结构化风险分、中文摘要和带来源的证据。
-- 应用层使用 30/70 阈值计算风险等级和建议动作。
-- CLI、FastAPI、控制台/文件日志与 JSONL 审计可用。
-- 自动化测试覆盖场景、边界、接口、失败路径、日志和审计。
+| 天 | 内容 | 状态 |
+|---|---|---|
+| D1 | 真实规模数据层：Sparkov + 合成设备层、欺诈模式与误报陷阱注入、SQLite 仓储、按时间点查询；预留反馈/事件/画像版本接口 | 已完成 |
+| D2 | 确定性下钻工具（不可能旅行、交易频率、设备共用/关联账户、商户近期拒付、试卡模式）；基于 history 重新校准规则；路由层；网关幂等 | 未开始 |
+| D3 | 4 个子 Agent + 有界 Orchestrator（LangGraph 子图 + `Send` 并行）、引用校验、超时降级 | 未开始 |
+| D4 | 评分融合、Critic、OTP/转人工 interrupt、feedback 写入（最小闭环） | 未开始 |
+| D5 | 评估：replay 分层抽样，对比纯规则 / 单 Agent / 多 Agent+Critic 的召回、误报、复核率、引用准确率、延迟、成本；接入 Langfuse | 未开始 |
+| D6 | Streamlit 审核工作台（调查时间线 + 人工审批）、Docker Compose | 未开始 |
+| D7 | README（架构图、评估表、Demo GIF）、简历要点与面试问答 | 未开始 |
 
-### Phase 2：显式 LangGraph 工作流
+D1–D5 必须完成；D6、D7 视进度取舍。
 
-- 四路 Tool 节点并行收集用户画像、历史交易、设备和商户上下文，全部完成后再生成风险因子。
-- `phase2-v1` 规则节点独立计算 0–100 分；LLM 只解释并引用现有 `factor_id`，校验失败即标记 FAILED。
-- LOW/HIGH 自动完成；MEDIUM 使用 LangGraph `interrupt`、SQLite checkpoint 和同一 `thread_id` 暂停及恢复。
-- 支持人工批准、拒绝和覆盖分数，完整保存原始决定与人工决定。
-- 提供启动、状态查询、待审分页、恢复、失败重试的 JSON 与脱敏 SSE 接口。
-- 工作流状态迁移和最终调查分别审计，应用重启后可恢复本地暂停任务。
+### 加分项（规划内任务完成后再做）
 
-### Phase 3：Multi-Agent
+| 优先级 | 内容 |
+|---|---|
+| 1 | outbox + 后台 worker + 用户画像刷新（实体记忆）：只用已确认或过观察期的交易更新，防画像投毒 |
+| 2 | 欺诈模式库（模式记忆）：从 `confirmed_label` 的新案例中由 LLM 提炼结构化模式卡片，`candidate` → 回测 → 人工批准 → `active`，带版本可回滚 |
+| 3 | ML 欺诈概率（LightGBM），仅用于路由层 |
 
-- 按行为、设备、地理、商户领域拆分专家。
-- Orchestrator 只做任务分派，Evidence Aggregator 负责去重和冲突处理。
-- 使用评估集验证 Multi-Agent 相对单 Agent 的收益、延迟和成本。
+### 明确不做
 
-### Phase 4：RAG
-
-- 接入投诉、客服记录、商户材料和历史欺诈案例。
-- 每条非结构化证据必须保留文档来源与定位信息。
-- 防止检索内容覆盖系统规则或注入工具指令。
-
-### Phase 5：ML 风险模型
-
-- 从金额偏移、设备、地理、商户和历史行为构建稳定特征。
-- ML 模型输出欺诈概率；LLM 负责调查和解释，不负责最终定价或授权。
-- 建立离线指标、阈值评估、误报分析和模型版本追踪。
-
-### Phase 6：生产化
-
-- 对接消息流、数据库、缓存和真实风控情报服务。
-- 增加认证、幂等、限流、超时预算、监控、告警和灾备降级。
-- 接入人工裁决和真实欺诈标签，形成持续评估闭环。
+- RAG：数据以结构化为主，工具查询比向量检索更准；只预留 `CaseSearchPort` 接口口子。非结构化数据（投诉、客服记录）多时再接入。
+- 消息队列、Postgres、认证体系等生产化中间件：用 SQLite outbox 等轻量方案说明设计，生产替换方案写入文档。
 
 ## 已完成内容
 
-- 初始化 Python 3.12 + uv 的 `src` 布局项目与依赖配置。
-- 实现严格领域模型、JSON 仓储、4 个 LangChain Tools 和 6 个演示场景。
-- 实现确定性 Mock Investigator 与 `gpt-5.5` Live Investigator。
-- 实现固定 30/70 策略、结构化证据、完整结果元数据与 PoC 免责声明。
-- 实现 Typer CLI、FastAPI 健康检查和同步单笔调查接口。
-- 实现 SSE 单笔调查接口，支持调查开始、工具开始/结束、完整响应、错误和完成事件。
-- 实现统一文本日志、文件轮转、敏感信息遮蔽和 JSONL 审计。
-- 增加 pytest、ruff、mypy 配置以及功能、接口、日志、审计和 Live smoke 测试。
-- 编写中文 README、环境配置样例与仓库持续维护规则。
-- 实现显式 `StateGraph`、四路并行上下文收集、不可变风险因子和 `phase2-v1` 确定性评分。
-- 实现 Mock/Live 结构化 narrative、`factor_id` 引用校验、30/70 决策路由和 MEDIUM 人工中断。
-- 实现 `AsyncSqliteSaver` checkpoint、工作流索引/审核表、应用重启恢复及 FAILED 同线程重试。
-- 实现 `/v2` JSON/SSE 启动、查询、待审分页、恢复和重试接口，以及状态迁移/最终结果双审计。
-- Live LLM 增加统一供应商配置，可在 OpenAI `gpt-5.5` 与 DeepSeek 模型之间切换，Phase 1/2 共用模型工厂且不静默降级。
+- Phase 0：严格领域模型、仓储接口、4 个只读 LangChain Tools。
+- Phase 1：Mock/Live 单 Agent 调查（`create_agent`），30/70 固定策略，Typer CLI、FastAPI 同步与 SSE 接口，日志脱敏与 JSONL 审计。
+- Phase 2：显式 `StateGraph`，四路并行取数、`phase2-v1` 确定性评分、LLM 仅生成解释并通过 `factor_id` 引用校验；MEDIUM 风险 `interrupt` 人工复核，`AsyncSqliteSaver` 跨进程恢复与 FAILED 重试；`/v2` JSON 与 SSE API。
+- 模型供应商：OpenAI `gpt-5.5` 与 DeepSeek `deepseek-flash` 可切换，统一模型工厂、不静默降级；配置集中在 `config.json`。
+- D1 数据层：Sparkov 构建器、`data build/stats` 命令、`SqliteFraudRepository`、时间点查询、7 个 replay 场景、反馈/outbox 表预留。
 
 ## 当前技术决策与限制
 
-- Mock 为默认模式，Live 不会静默降级。
-- 业务数据只来自版本化本地 JSON，不包含真实数据库、RAG、IP 情报或外部商业 API；SQLite 仅保存 Phase 2 checkpoint、索引和模拟审核数据。
-- FastAPI 仅支持无认证的同步单笔请求，不支持批量、队列或后台任务。
-- Mock 规则用于可重复演示，不是经过真实欺诈数据训练或校准的风险模型。
-- `/v1` Live Agent 的风险分仍来自 LLM；`/v2` 的风险分完全来自版本化规则，LLM 只能解释既有风险因子。
-- 日志和本地审计尚不具备生产环境的访问控制、加密、集中存储和保留策略。
-- Phase 2 SQLite 限单进程、单 Uvicorn worker，checkpoint 未加密且只能保存本地模拟数据；生产多实例应迁移 PostgreSQL checkpointer。
+- `data_backend` 默认 `json`（离线测试用演示夹具）；真实数据需先构建 SQLite 并在 `config.json` 设置 `"data_backend": "sqlite"`。
+- Sparkov 是模拟数据且全部为美国境内交易；设备、境外 IP、试卡与误报陷阱是固定种子的合成层，评估结论需注明数据来源。
+- 用户画像与设备/商户统计是切分点上的静态快照；replay 期间不更新（后续由异步记忆模块刷新）。
+- `/v1` Live Agent 的风险分仍来自 LLM；`/v2` 分数完全来自规则。新架构落地后 `/v1` 仅作为单 Agent 基线保留。
+- SQLite checkpoint 限单进程、单 worker，checkpoint 未加密；日志与审计不具备生产级访问控制。
+- DeepSeek 思考模式默认关闭（LangChain 不回传 `reasoning_content`，多轮工具调用不兼容）。
 
 ## 下一步工作
 
-1. 为 Phase 2 建立更大的带人工标签离线评估集，评估规则阈值、误报率和复核吞吐量。
-2. 为 SSE 增加客户端断开监控、心跳、反向代理超时和慢消费者策略。
-3. 设计 Phase 3 专家节点边界与证据聚合协议，并比较单工作流和 Multi-Agent 的成本/延迟。
-4. 生产化前将 checkpoint 迁移到 PostgreSQL，并加入认证、加密、并发控制和数据保留/清理策略。
-5. 为真实数据源定义端口适配器、认证方式、延迟预算和脱敏策略。
-6. 配置有效 DeepSeek Key 时执行可选真实 API smoke test，持续验证工具调用及结构化输出兼容性。
+1. D2：实现下钻工具（不可能旅行、velocity、设备共用与关联账户、试卡模式、商户近期拒付），全部按 `before` 时间点计算。
+2. D2：用 history 数据重新校准规则阈值，实现路由层（白名单/硬规则/灰区）与网关幂等。
+3. D3：设计子 Agent 的结构化发现协议（引用 tool call id）与 Orchestrator 的覆盖率收敛条件。
+4. 排查一次未复现的离线测试偶发失败。
 
 ## 迭代记录
 
@@ -146,3 +129,24 @@
 - DeepSeek Live smoke test 的启用条件复用项目 Settings，支持从 `.env` 或系统环境变量安全读取 Key，不输出密钥内容。
 - 已真实调用 `deepseek-v4-pro` 完成 Phase 1 Tool Calling 与结构化调查 smoke test；当前 Key 无权访问 `deepseek-v4-flash`，需在 `.env` 中选择获授权模型。
 - 已真实调用 `deepseek-v4-pro` 完成 Phase 2 验证：确定性评分后成功生成结构化 narrative，全部 evidence 引用均通过 `factor_id` 校验，MEDIUM 工作流成功 interrupt 并以同一 `thread_id` 经人工 APPROVE 恢复为 COMPLETED。
+
+### 2026-12-13 — DeepSeek 配置改为 config.json
+
+- 按 DeepSeek 官方最新文档，默认模型改为 `deepseek-flash`（当前由 DeepSeek-V4.1-Flash 提供服务），Base URL 可配置以支持第三方转发 Key。
+- 新增项目根目录 `config.json` 配置源（优先级：显式参数 > config.json > 环境变量 > .env），提供 `config.example.json`，真实 `config.json` 已加入 `.gitignore`。
+- 显式传递 `extra_body={"thinking": {"type": ...}}`，默认关闭思考模式：思考模式下多轮 Tool Calling 需回传 `reasoning_content`，LangChain Chat Completions 客户端不支持；开启时传递 `reasoning_effort`。
+- 离线测试通过 autouse fixture 隔离本地 `config.json`；42 项离线测试、ruff、mypy 通过。
+- `deepseek_reasoning_effort` 按官方文档接受 minimal/low/medium/high/xhigh/max/ultra，由服务端映射。
+- 已通过第三方转发 Base URL 真实调用 `deepseek-flash`，Phase 1 Tool Calling 与 Phase 2 interrupt/resume 两项 Live smoke 通过。
+
+### 2026-12-13 — D1 真实规模数据层
+
+- 下载 Sparkov 数据（HF 镜像，CC0）：1,048,575 行、965 名用户、6,006 笔欺诈、2019-01 至 2020-03；该镜像经 Excel 截断且卡号有精度损失（21 个撞号），改用姓名+生日+邮编哈希识别用户。
+- 新增 `data_builder.py` 与 `fraud-detection data build/stats`：抽样 300 名用户，以 2019-10-01 切分 history/replay，删除个人字段，叠加固定种子的设备/境外 IP 合成层，标注 `stolen_card`、`account_takeover`，注入 `card_testing_probe` 与三类合法误报陷阱。
+- 默认构建结果：315,436 笔交易（history 193,986 / replay 121,450），欺诈 1,939 笔，其中 replay 762 笔；403 台设备、693 个商户、7 个 `replay_*` 场景；数据库约 122MB，构建约 18 秒。
+- 防泄漏：画像只用 history 中已确认合法交易；设备关联用户和商户欺诈率只用 history；`get_recent_transactions` 新增 `before` 参数，Phase 1/2 调查一律按交易时间点查询。
+- 新增 `SqliteFraudRepository`（只读、每次调用独立连接）与 `build_repository` 工厂，`data_backend=json|sqlite` 可切换；JSON 夹具保留用于离线测试。
+- 预留闭环与异步记忆接口：画像表含 `profile_version/as_of/updated_at`；工作流库新增 `feedback`（区分 `review_decision` 与 `confirmed_label`）和 outbox `events` 表，暂无写入方。
+- 新增 8 项数据层测试（个人字段删除、构建确定性、切分与标签、画像/设备/商户统计不越过切分点、按时间点查询、SQLite 后端完整调查、缺库提示）；50 项离线测试、ruff、mypy 通过。
+- 已知问题：一次离线全量测试出现过偶发失败，此后 55 次重跑未复现，原因待查。
+- 已知限制：现有 `phase2-v1` 规则阈值按演示夹具设计，Sparkov 商户欺诈率普遍低于 8%，商户规则在真实数据上基本不触发，D2 重新校准。

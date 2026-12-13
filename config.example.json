@@ -1,0 +1,13 @@
+{
+  "data_backend": "sqlite",
+  "fraud_db_path": "data/fraud.db",
+  "agent_mode": "live",
+  "llm_provider": "deepseek",
+  "deepseek_api_key": "",
+  "deepseek_base_url": "https://api.deepseek.com",
+  "deepseek_model": "deepseek-flash",
+  "deepseek_thinking": "disabled",
+  "deepseek_reasoning_effort": "high",
+  "deepseek_timeout_seconds": 60,
+  "deepseek_max_retries": 2
+}
