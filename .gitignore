@@ -32,3 +32,4 @@ CLAUDE.md
 data/raw/
 data/*.db
 data/*.db.tmp
+data/eval/

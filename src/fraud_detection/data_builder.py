@@ -124,6 +124,7 @@ CREATE INDEX idx_txn_user_time ON transactions(user_id, occurred_at);
 CREATE INDEX idx_txn_device_time ON transactions(device_id, occurred_at);
 CREATE INDEX idx_txn_merchant_time ON transactions(merchant_id, occurred_at);
 CREATE INDEX idx_txn_split ON transactions(split, occurred_at);
+CREATE INDEX idx_txn_time ON transactions(occurred_at);
 CREATE TABLE scenarios (
     name TEXT PRIMARY KEY,
     description TEXT NOT NULL,
@@ -376,7 +377,12 @@ class _SyntheticLayer:
                 )
             return items
 
-        device = rng.choice(self.ring_devices)
+        if rng.random() < 0.6:
+            device = rng.choice(self.ring_devices)
+        else:
+            # A one-off device never seen anywhere, so device intelligence cannot help.
+            device = f"d_fresh_{_short_hash(items[burst[0]].transaction_id)}"
+            self.device_types[device] = rng.choice(("desktop", "mobile"))
         country = rng.choice(FOREIGN_COUNTRIES) if rng.random() < 0.5 else "US"
         for index in burst:
             items[index] = replace(
@@ -501,7 +507,7 @@ def _device_rows(
         compromised = device_id in fraud_linked
         if compromised:
             risk, description = rng.uniform(0.85, 0.99), "设备曾关联已确认的欺诈交易"
-        elif device_id.startswith("d_ring_"):
+        elif device_id.startswith(("d_ring_", "d_fresh_")):
             risk, description = rng.uniform(0.35, 0.7), "外部情报显示该设备指纹存在可疑特征"
         elif device_id.endswith("_n"):
             risk, description = rng.uniform(0.3, 0.5), "近期首次出现的移动设备"
@@ -525,7 +531,7 @@ def _device_rows(
 SCENARIO_SPECS: tuple[tuple[str, str | None, str], ...] = (
     ("replay_normal", None, "常用设备、常用国家、日常金额的正常交易"),
     ("replay_stolen_card", "stolen_card", "卡片被盗刷：设备和国家正常，异常主要体现在金额与时段"),
-    ("replay_account_takeover", "account_takeover", "账户被盗：陌生设备（欺诈团伙设备池）发起交易"),
+    ("replay_account_takeover", "account_takeover", "账户被盗：陌生设备发起交易"),
     ("replay_card_testing", "card_testing_probe", "连续小额试卡交易之一"),
     ("replay_legit_new_device", "legit_new_device", "合法用户换新手机后的首批交易（误报陷阱）"),
     ("replay_legit_shared_device", "legit_shared_device", "家庭共用平板上的合法交易（误报陷阱）"),

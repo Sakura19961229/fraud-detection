@@ -1,17 +1,25 @@
 """FastAPI entry point."""
 
 import json
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import NoReturn
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 
 from fraud_detection.agent import ConfigurationError, UpstreamAgentError
 from fraud_detection.config import Settings, get_settings
+from fraud_detection.features import SqliteFeatureStore
+from fraud_detection.gateway import (
+    Gateway,
+    GatewayResponse,
+    GatewayStore,
+    IdempotencyConflictError,
+)
 from fraud_detection.logging_config import setup_logging
 from fraud_detection.models import (
     HealthResponse,
@@ -31,9 +39,25 @@ from fraud_detection.phase2_service import (
     Phase2Service,
     WorkflowRetryLimitError,
 )
-from fraud_detection.repositories import build_repository
+from fraud_detection.repositories import SqliteFraudRepository, build_repository
+from fraud_detection.router import Router
+from fraud_detection.scorecard import load_calibration
 from fraud_detection.service import InvestigationService
 from fraud_detection.workflow_store import WorkflowConflictError, WorkflowNotFoundError
+
+
+def _build_gateway(settings: Settings) -> tuple[Gateway | None, str]:
+    if settings.data_backend != "sqlite":
+        return None, "网关需要 sqlite 数据源，请在 config.json 设置 data_backend 为 sqlite"
+    try:
+        router = Router(
+            SqliteFraudRepository(settings.fraud_db_path),
+            SqliteFeatureStore(settings.fraud_db_path),
+            load_calibration(settings.fraud_db_path),
+        )
+    except (FileNotFoundError, LookupError) as exc:
+        return None, str(exc)
+    return Gateway(router, GatewayStore(settings.checkpoint_db_path)), ""
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -42,6 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     repository = build_repository(active_settings)
     service = InvestigationService(active_settings, repository)
     phase2_service = Phase2Service(active_settings, repository)
+    gateway, gateway_error = _build_gateway(active_settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -53,7 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application = FastAPI(
         title="Fraud Detection PoC",
         version="0.1.0",
-        description="Phase 0-2 credit-card fraud investigation service",
+        description="Credit-card fraud investigation service",
         lifespan=lifespan,
     )
 
@@ -65,6 +90,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else "deterministic-mock-v1"
         )
         return HealthResponse(mode=active_settings.agent_mode, model=model)
+
+    @application.post("/v3/transactions", response_model=GatewayResponse)
+    async def submit_transaction(
+        transaction: Transaction, x_api_key: str | None = Header(default=None)
+    ) -> GatewayResponse:
+        """网关入口：认证、幂等，并在毫秒级给出放行 / 拦截 / 待调查的分流结果。"""
+        allowed = [key.get_secret_value() for key in active_settings.gateway_api_keys]
+        if allowed and not any(secrets.compare_digest(x_api_key or "", key) for key in allowed):
+            raise HTTPException(status_code=401, detail="缺少或错误的 X-API-Key")
+        if gateway is None:
+            raise HTTPException(status_code=503, detail=gateway_error)
+        try:
+            return await gateway.submit(transaction)
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @application.post("/v1/investigations", response_model=InvestigationResult)
     def investigate(transaction: Transaction) -> InvestigationResult:

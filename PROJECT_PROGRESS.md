@@ -43,7 +43,7 @@
 | 天 | 内容 | 状态 |
 |---|---|---|
 | D1 | 真实规模数据层：Sparkov + 合成设备层、欺诈模式与误报陷阱注入、SQLite 仓储、按时间点查询；预留反馈/事件/画像版本接口 | 已完成 |
-| D2 | 确定性下钻工具（不可能旅行、交易频率、设备共用/关联账户、商户近期拒付、试卡模式）；基于 history 重新校准规则；路由层；网关幂等 | 未开始 |
+| D2 | 确定性下钻工具（不可能旅行、交易频率、设备共用/关联账户、商户近期拒付、试卡模式）；基于 history 重新校准规则；路由层；网关幂等 | 已完成 |
 | D3 | 4 个子 Agent + 有界 Orchestrator（LangGraph 子图 + `Send` 并行）、引用校验、超时降级 | 未开始 |
 | D4 | 评分融合、Critic、OTP/转人工 interrupt、feedback 写入（最小闭环） | 未开始 |
 | D5 | 评估：replay 分层抽样，对比纯规则 / 单 Agent / 多 Agent+Critic 的召回、误报、复核率、引用准确率、延迟、成本；接入 Langfuse | 未开始 |
@@ -72,6 +72,7 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - Phase 2：显式 `StateGraph`，四路并行取数、`phase2-v1` 确定性评分、LLM 仅生成解释并通过 `factor_id` 引用校验；MEDIUM 风险 `interrupt` 人工复核，`AsyncSqliteSaver` 跨进程恢复与 FAILED 重试；`/v2` JSON 与 SSE API。
 - 模型供应商：OpenAI `gpt-5.5` 与 DeepSeek `deepseek-flash` 可切换，统一模型工厂、不静默降级；配置集中在 `config.json`。
 - D1 数据层：Sparkov 构建器、`data build/stats` 命令、`SqliteFraudRepository`、时间点查询、7 个 replay 场景、反馈/outbox 表预留。
+- D2 快速路由：5 个按时间点计算的下钻特征与对应 LangChain 工具、15 因子数据校准评分卡、3 条硬规则、带调查预算的阈值选择、`route` / `eval route` / `data calibrate` 命令、`POST /v3/transactions` 网关（API Key、规范化、幂等）。
 
 ## 当前技术决策与限制
 
@@ -84,10 +85,9 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 
 ## 下一步工作
 
-1. D2：实现下钻工具（不可能旅行、velocity、设备共用与关联账户、试卡模式、商户近期拒付），全部按 `before` 时间点计算。
-2. D2：用 history 数据重新校准规则阈值，实现路由层（白名单/硬规则/灰区）与网关幂等。
-3. D3：设计子 Agent 的结构化发现协议（引用 tool call id）与 Orchestrator 的覆盖率收敛条件。
-4. 排查一次未复现的离线测试偶发失败。
+1. D3：为 4 个子 Agent 划分下钻工具，设计结构化发现协议（每条发现引用 tool call id），实现有界 Orchestrator（最多 2 轮、覆盖率收敛）与超时降级。
+2. D3：灰区交易（网关 `PENDING_INVESTIGATION`）接入多 Agent 调查；路由命中的因子作为调查起点。
+3. D5 评估需要回答：灰区中欺诈只占约 3.4%，多 Agent 能否在不提高误报的前提下把它们分出来。
 
 ## 迭代记录
 
@@ -148,5 +148,17 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - 新增 `SqliteFraudRepository`（只读、每次调用独立连接）与 `build_repository` 工厂，`data_backend=json|sqlite` 可切换；JSON 夹具保留用于离线测试。
 - 预留闭环与异步记忆接口：画像表含 `profile_version/as_of/updated_at`；工作流库新增 `feedback`（区分 `review_decision` 与 `confirmed_label`）和 outbox `events` 表，暂无写入方。
 - 新增 8 项数据层测试（个人字段删除、构建确定性、切分与标签、画像/设备/商户统计不越过切分点、按时间点查询、SQLite 后端完整调查、缺库提示）；50 项离线测试、ruff、mypy 通过。
-- 已知问题：一次离线全量测试出现过偶发失败，此后 55 次重跑未复现，原因待查。
+- 已知问题：一次离线全量测试出现过偶发失败，此后 55 次重跑未复现，原因待查（D2 再重跑 20 次仍未复现）。
 - 已知限制：现有 `phase2-v1` 规则阈值按演示夹具设计，Sparkov 商户欺诈率普遍低于 8%，商户规则在真实数据上基本不触发，D2 重新校准。
+
+### 2026-12-13 — D2 下钻工具、评分卡校准、路由与网关
+
+- 新增 `features.py`：交易频率、试卡、国家/不可能旅行（国家中心点距离 ÷ 时间间隔 > 900 km/h）、设备关联、商户近期欺诈率，全部按 `at` 时间点查询，欺诈标签延迟 7 天才算确认；批量任务可复用连接，全网欺诈率按天缓存。
+- 新增 5 个下钻 LangChain 工具（`build_drilldown_tools`），供 D3 子 Agent 使用。
+- 新增 `scorecard.py`：15 个风险因子，用 history 分层样本（全部欺诈 + 全部误报陷阱 + 2 万笔加权抽样的普通交易）计算 lift 并换算权重，高风险商户类别也由数据选出（grocery_pos、misc_net、shopping_net）。
+- 校准时修复两个问题：设备欺诈关联原先把受害者自己的手机算进去，导致 17% 的正常流量被硬规则拦截，改为只统计其他账户；合成层盗号 100% 来自团伙设备池、过于容易，改为 40% 使用一次性新设备。
+- 阈值策略：放行阈值先满足漏放 ≤ 5%，若调查流量超过 10% 预算则上调；评分本身达不到 90% 拦截精度，因此只由硬规则自动拦截。校准结果带版本号存入 `scorecard_calibrations` 表，含阈值-漏放-调查量曲线。
+- replay（校准未见过的 2019-10 之后数据）评估：91.1% 流量快速放行，其中漏掉 8.8% 欺诈；0.3% 流量被硬规则拦截，拦下 45.6% 欺诈，正常交易误拦 0；8.6% 流量进入调查，含 45.6% 欺诈（灰区欺诈率约 3.4%）。路由延迟 p50 1.5ms、p95 2.2ms。
+- 新增 `route`、`eval route`、`data calibrate` 命令；`data build` 结束后自动校准。
+- 新增 `gateway.py` 与 `POST /v3/transactions`：可选 API Key、金额与时间规范化后哈希、`transaction_id` 幂等（重放标记 `idempotent_replay`，内容不同返回 409，并发写入用 `INSERT OR IGNORE`）。已用 uvicorn + curl 实测首次请求、重试、篡改三种情况。
+- 新增 10 项 D2 测试；60 项离线测试、ruff、mypy 通过，连续 20 次重跑无失败。

@@ -1,10 +1,11 @@
-"""LangChain tools exposing the Phase 0 data layer."""
+"""LangChain tools exposing the data layer and point-in-time drill-down features."""
 
 from datetime import UTC, datetime
 from typing import Any
 
 from langchain_core.tools import BaseTool, tool
 
+from fraud_detection.features import SqliteFeatureStore
 from fraud_detection.repositories import FraudRepository
 
 
@@ -67,3 +68,50 @@ def build_tools(repository: FraudRepository) -> list[BaseTool]:
         }
 
     return [get_user_profile, get_recent_transactions, check_device, check_merchant]
+
+
+def _at(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def build_drilldown_tools(store: SqliteFeatureStore) -> list[BaseTool]:
+    """Point-in-time drill-down tools; ``at`` must be the investigated transaction's time."""
+
+    @tool
+    def check_velocity(user_id: str, at: str) -> dict[str, Any]:
+        """统计用户在 at 之前 1 小时、24 小时、30 天的交易笔数和金额，以及相对日常的爆发倍数。"""
+        return {"found": True, "data": store.velocity(user_id, _at(at)), "message": None}
+
+    @tool
+    def check_card_testing(user_id: str, at: str) -> dict[str, Any]:
+        """检查 at 之前 60 分钟内的小额线上交易（试卡迹象），返回笔数、商户数和金额。"""
+        return {"found": True, "data": store.card_testing(user_id, _at(at)), "message": None}
+
+    @tool
+    def check_geo_travel(user_id: str, country: str, at: str) -> dict[str, Any]:
+        """检查用户此前是否在该国家交易过，以及与上一笔交易之间是否存在不可能旅行。"""
+        return {"found": True, "data": store.geo(user_id, country, _at(at)), "message": None}
+
+    @tool
+    def check_device_links(device_id: str, user_id: str, at: str) -> dict[str, Any]:
+        """查询设备在 at 之前的使用情况。
+
+        返回是否为该用户常用、被多少其他账户使用、关联多少已确认欺诈账户。
+        """
+        data = store.device_links(device_id, user_id, _at(at))
+        return {"found": True, "data": data, "message": None}
+
+    @tool
+    def check_merchant_recent(merchant_id: str, at: str) -> dict[str, Any]:
+        """查询商户在 at 之前 30 天已确认的欺诈率，以及相对全网的倍数。"""
+        data = store.merchant_recent(merchant_id, _at(at))
+        return {"found": True, "data": data, "message": None}
+
+    return [
+        check_velocity,
+        check_card_testing,
+        check_geo_travel,
+        check_device_links,
+        check_merchant_recent,
+    ]

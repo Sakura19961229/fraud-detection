@@ -133,6 +133,26 @@ uv run fraud-detection data stats
 - 用户画像只用 history 中已确认合法的交易计算（防止欺诈交易污染基线）；设备关联用户、商户欺诈率也只用 history 计算；`get_recent_transactions` 通过 `before` 参数只返回被调查交易之前的记录，回放时不会看到“未来数据”。
 - 内置 7 个 `replay_*` 场景，覆盖每种欺诈模式和误报陷阱，可用 `uv run fraud-detection scenarios` 查看。
 
+## 快速路由（网关 + 评分卡）
+
+`data build` 结束后会自动用 history 校准评分卡；也可以单独运行 `uv run fraud-detection data calibrate` 追加一个新版本。
+
+- **下钻特征**（`features.py`，全部只看交易时间点之前的数据）：交易频率、试卡迹象、国家与不可能旅行、设备关联账户、商户近 30 天欺诈率。欺诈标签按 7 天延迟才算"已确认"。这 5 项同时封装为 LangChain 工具，供后续 Agent 调用。
+- **评分卡**（`scorecard.py`）：15 个是/否风险因子，权重 = `clip(round(10 × ln(lift)), 0, 40)`，lift 来自 history 中该因子出现时欺诈率相对基准的倍数；分数 = 命中因子权重之和（上限 100）。
+- **硬规则**：设备关联其他账户的已确认欺诈、设备情报标记受损、60 分钟内 ≥3 笔小额线上交易（试卡），命中即拦截。
+- **路由阈值**：先按"快速放行通道漏掉的欺诈 ≤ 5%"选放行阈值；若送去调查的流量超过 10% 的预算，则提高阈值并记录实际漏放率。评分本身达不到 90% 拦截精度时不做基于分数的自动拦截。
+
+```bash
+uv run fraud-detection route --scenario replay_account_takeover   # 单笔路由
+uv run fraud-detection eval route --output data/eval/route-replay.json   # 在 replay 上评估
+```
+
+网关接口 `POST /v3/transactions`（需要 sqlite 数据源）：
+
+- `config.json` 中 `gateway_api_keys` 非空时必须携带 `X-API-Key`，否则 401；为空时不鉴权（仅限本地开发）。
+- 以 `transaction_id` 幂等：相同内容重试返回已保存结果并标记 `idempotent_replay: true`；相同 ID 不同内容返回 409。金额与时间先规范化再比较，`"120"` 与 `"120.00"` 视为相同。
+- 返回 `ALLOW` / `BLOCK` / `PENDING_INVESTIGATION` 以及评分、命中因子和校准版本；网关不调用 LLM。
+
 ## CLI 使用
 
 列出内置场景：
