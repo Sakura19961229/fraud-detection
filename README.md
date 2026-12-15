@@ -153,6 +153,30 @@ uv run fraud-detection eval route --output data/eval/route-replay.json   # 在 r
 - 以 `transaction_id` 幂等：相同内容重试返回已保存结果并标记 `idempotent_replay: true`；相同 ID 不同内容返回 409。金额与时间先规范化再比较，`"120"` 与 `"120.00"` 视为相同。
 - 返回 `ALLOW` / `BLOCK` / `PENDING_INVESTIGATION` 以及评分、命中因子和校准版本；网关不调用 LLM。
 
+## 多 Agent 调查（灰区交易）
+
+路由判为 `INVESTIGATE` 的交易交给有界的多 Agent 调查（`investigation.py`，LangGraph `Send` 并行）：
+
+```text
+plan（主管选领域）──Send×N──> run_expert（专家并行取证）──> assess_coverage
+                                                         ├─ 未覆盖且轮数未满 → 带反馈补查（Send）
+                                                         └─ 覆盖完成 / 达到 2 轮 / 时间预算耗尽 → 结束
+```
+
+- 4 个专家：消费行为与金额、地理位置、设备与关联账户、商户。路由命中因子所属的领域必须被调查，主管（LLM）可以额外派出其他专家寻找反向证据。
+- 工具绑定到被调查的交易：没有参数，模型只能选"查哪一项"，不能改用户或时间，因此看不到未来数据。
+- 每个工具结果带 `evidence_ref`（如 `device#2`），路由因子可用 `route:<factor_id>` 引用；结论必须引用本次真实产生的 ref，否则被丢弃并计数。
+- 每个专家最多 3 次工具调用，之后强制提交 `SubmitFindings`。没有使用 `ToolCallLimitMiddleware`：它会把结构化输出那次工具调用也计入上限。
+- 专家只陈述事实发现（风险 / 反向证据 / 数据缺失），不打分、不决策。
+- 运行时失败或超时不会让请求失败：该专家记为 `FAILED`/`TIMEOUT`，下一轮带反馈重试，报告标记 `degraded`；主管失败时退回确定性规划。缺少 API Key 等配置错误仍然直接报错。
+
+```bash
+uv run fraud-detection investigate-v3 --scenario replay_account_takeover --mode mock
+uv run fraud-detection investigate-v3 --scenario replay_account_takeover --mode live --json
+```
+
+RAG 不在本项目实现：证据以结构化数据为主，时间点工具比向量检索更准确。`case_search.py` 预留了 `CaseSearchPort` 接口，需要接入投诉、客服记录等非结构化数据时，可以作为专家的一个证据工具。
+
 ## CLI 使用
 
 列出内置场景：

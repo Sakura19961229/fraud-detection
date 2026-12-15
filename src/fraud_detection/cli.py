@@ -1,10 +1,11 @@
 """Typer command-line interface."""
 
+import asyncio
 import json
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import typer
 from pydantic import ValidationError
@@ -13,6 +14,7 @@ from fraud_detection.agent import ConfigurationError, UpstreamAgentError
 from fraud_detection.config import Settings
 from fraud_detection.data_builder import DEFAULT_CUTOFF, BuildOptions, build_database
 from fraud_detection.features import SqliteFeatureStore
+from fraud_detection.investigation import DOMAIN_LABELS, ExpertReport, MultiAgentInvestigator
 from fraud_detection.logging_config import setup_logging
 from fraud_detection.models import Transaction
 from fraud_detection.repositories import (
@@ -146,6 +148,75 @@ def route_transaction(
             transaction = Transaction.model_validate(json.load(handle))
     decision = router.route(transaction)
     typer.echo(json.dumps(decision.model_dump(mode="json"), ensure_ascii=False, indent=2))
+
+
+def _print_progress(node: str, delta: dict[str, Any]) -> None:
+    if node == "plan":
+        plan = delta["plan"]
+        typer.echo(f"[计划] 派出 {', '.join(delta['dispatch'])}：{plan['rationale']}")
+    elif node == "run_expert":
+        for item in delta["reports"]:
+            report = ExpertReport.model_validate(item)
+            typer.echo(
+                f"[专家·{DOMAIN_LABELS[report.domain]}·第{report.round}轮] {report.status} "
+                f"工具 {report.tool_calls} 次，有效发现 {len(report.findings)} 条，"
+                f"引用无效被丢弃 {len(report.rejected_findings)} 条，{report.duration_ms}ms"
+            )
+            for finding in report.findings:
+                refs = ", ".join(finding.evidence_refs)
+                typer.echo(
+                    f"    - [{finding.direction}/{finding.severity}] {finding.claim} ({refs})"
+                )
+    elif node == "assess_coverage":
+        if "converged_reason" in delta:
+            typer.echo(f"[收敛] {delta['converged_reason']}")
+        else:
+            typer.echo(f"[第 {delta['round']} 轮] 补查 {', '.join(delta['dispatch'])}")
+
+
+@app.command("investigate-v3")
+def investigate_v3(
+    scenario: Annotated[str | None, typer.Option(help="内置场景名称")] = None,
+    input_file: Annotated[Path | None, typer.Option(help="交易 JSON 文件")] = None,
+    mode: Annotated[Literal["mock", "live"] | None, typer.Option(help="临时选择模式")] = None,
+    show_json: Annotated[bool, typer.Option("--json", help="输出完整报告 JSON")] = False,
+) -> None:
+    """多 Agent 调查：路由 → 主管派发专家并行取证 → 覆盖率校验（最多 2 轮）。"""
+    settings = Settings()
+    if mode is not None:
+        settings = Settings(**{**settings.model_dump(), "agent_mode": mode})
+    setup_logging(settings)
+    if bool(scenario) == bool(input_file):
+        raise typer.BadParameter("必须且只能指定 --scenario 或 --input-file")
+    router, repository = _sqlite_router(settings)
+    if scenario:
+        selected = repository.get_scenario(scenario)
+        if selected is None:
+            raise typer.BadParameter(f"未知场景：{scenario}")
+        transaction = selected.transaction
+    else:
+        assert input_file is not None
+        with input_file.open(encoding="utf-8") as handle:
+            transaction = Transaction.model_validate(json.load(handle))
+    try:
+        investigator = MultiAgentInvestigator(
+            settings, repository, SqliteFeatureStore(settings.fraud_db_path), router
+        )
+    except ConfigurationError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    route = router.route(transaction)
+    typer.echo(f"[路由] {route.lane} 评分 {route.score}：{route.reason}")
+    report = asyncio.run(investigator.investigate(transaction, route, on_progress=_print_progress))
+    typer.echo(
+        f"[结果] 覆盖率 {report.coverage:.0%}（{len(report.covered_domains)}/"
+        f"{len(report.required_domains)}），{report.rounds} 轮，降级={report.degraded} "
+        f"{report.degraded_reasons}，LLM 调用 {report.llm_calls} 次，工具 {report.tool_calls} 次，"
+        f"tokens {report.token_usage['total_tokens']}，耗时 {report.duration_ms}ms，"
+        f"模型 {report.model}"
+    )
+    if show_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
 
 
 @eval_app.command("route")

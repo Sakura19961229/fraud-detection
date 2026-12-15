@@ -165,3 +165,35 @@ def test_live_deepseek_phase2_interrupt_resume_smoke(tmp_path: Path) -> None:
     assert final_result["decision_source"] == "HUMAN"
     assert final_result["final_action"] == "ALLOW"
     assert final_result["model"] == settings.deepseek_model
+
+
+@pytest.mark.live
+@pytest.mark.skipif(
+    Settings().deepseek_api_key is None or not Settings().fraud_db_path.is_file(),
+    reason="deepseek_api_key or the built SQLite dataset is not available",
+)
+def test_live_deepseek_multi_agent_investigation_smoke(tmp_path: Path) -> None:
+    import asyncio
+
+    from fraud_detection.features import SqliteFeatureStore
+    from fraud_detection.investigation import MultiAgentInvestigator
+    from fraud_detection.repositories import SqliteFraudRepository
+    from fraud_detection.router import Router
+    from fraud_detection.scorecard import load_calibration
+
+    settings = Settings(
+        agent_mode="live",
+        llm_provider="deepseek",
+        log_file=tmp_path / "live-d3.log",
+    )
+    db = settings.fraud_db_path
+    repository = SqliteFraudRepository(db)
+    router = Router(repository, SqliteFeatureStore(db), load_calibration(db))
+    scenario = repository.get_scenario("replay_account_takeover")
+    assert scenario is not None
+    investigator = MultiAgentInvestigator(settings, repository, SqliteFeatureStore(db), router)
+    report = asyncio.run(investigator.investigate(scenario.transaction))
+    assert report.model == settings.deepseek_model
+    assert report.valid_findings > 0
+    assert report.coverage > 0
+    assert report.token_usage["total_tokens"] > 0

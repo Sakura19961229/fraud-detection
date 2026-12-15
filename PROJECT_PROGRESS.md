@@ -44,7 +44,7 @@
 |---|---|---|
 | D1 | 真实规模数据层：Sparkov + 合成设备层、欺诈模式与误报陷阱注入、SQLite 仓储、按时间点查询；预留反馈/事件/画像版本接口 | 已完成 |
 | D2 | 确定性下钻工具（不可能旅行、交易频率、设备共用/关联账户、商户近期拒付、试卡模式）；基于 history 重新校准规则；路由层；网关幂等 | 已完成 |
-| D3 | 4 个子 Agent + 有界 Orchestrator（LangGraph 子图 + `Send` 并行）、引用校验、超时降级 | 未开始 |
+| D3 | 4 个子 Agent + 有界 Orchestrator（LangGraph 子图 + `Send` 并行）、引用校验、超时降级 | 已完成 |
 | D4 | 评分融合、Critic、OTP/转人工 interrupt、feedback 写入（最小闭环） | 未开始 |
 | D5 | 评估：replay 分层抽样，对比纯规则 / 单 Agent / 多 Agent+Critic 的召回、误报、复核率、引用准确率、延迟、成本；接入 Langfuse | 未开始 |
 | D6 | Streamlit 审核工作台（调查时间线 + 人工审批）、Docker Compose | 未开始 |
@@ -62,7 +62,7 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 
 ### 明确不做
 
-- RAG：数据以结构化为主，工具查询比向量检索更准；只预留 `CaseSearchPort` 接口口子。非结构化数据（投诉、客服记录）多时再接入。
+- RAG：数据以结构化为主，工具查询比向量检索更准；只预留 `CaseSearchPort` 接口口子（`case_search.py`）。非结构化数据（投诉、客服记录）多时再接入。
 - 消息队列、Postgres、认证体系等生产化中间件：用 SQLite outbox 等轻量方案说明设计，生产替换方案写入文档。
 
 ## 已完成内容
@@ -73,6 +73,7 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - 模型供应商：OpenAI `gpt-5.5` 与 DeepSeek `deepseek-flash` 可切换，统一模型工厂、不静默降级；配置集中在 `config.json`。
 - D1 数据层：Sparkov 构建器、`data build/stats` 命令、`SqliteFraudRepository`、时间点查询、7 个 replay 场景、反馈/outbox 表预留。
 - D2 快速路由：5 个按时间点计算的下钻特征与对应 LangChain 工具、15 因子数据校准评分卡、3 条硬规则、带调查预算的阈值选择、`route` / `eval route` / `data calibrate` 命令、`POST /v3/transactions` 网关（API Key、规范化、幂等）。
+- D3 多 Agent 调查：LLM 主管规划 + 4 个领域专家并行（`Send`），工具绑定交易时间点，`evidence_ref` 引用校验，每专家 ≤3 次工具调用，≤2 轮覆盖率收敛，专家失败/超时降级重试，`investigate-v3` 命令。
 
 ## 当前技术决策与限制
 
@@ -85,9 +86,10 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 
 ## 下一步工作
 
-1. D3：为 4 个子 Agent 划分下钻工具，设计结构化发现协议（每条发现引用 tool call id），实现有界 Orchestrator（最多 2 轮、覆盖率收敛）与超时降级。
-2. D3：灰区交易（网关 `PENDING_INVESTIGATION`）接入多 Agent 调查；路由命中的因子作为调查起点。
-3. D5 评估需要回答：灰区中欺诈只占约 3.4%，多 Agent 能否在不提高误报的前提下把它们分出来。
+1. D4 评分融合：把专家发现（方向、严重度、领域覆盖）与路由分用确定性公式合成最终分数；`degraded` 时退回路由分并转人工。
+2. D4 Critic：现有校验只保证引用的 ref 存在，不保证 ref 的内容支撑结论（D3 实测出现过结论引用了错误工具结果的情况）。Critic 需逐条核对"结论 ↔ 被引用证据"，只能把决策升级为转人工。
+3. D4 决策与闭环：放行 / OTP / 拒绝 / 转人工，OTP 与转人工使用 interrupt + checkpoint；人工结论写入 `feedback`；网关 `PENDING_INVESTIGATION` 接入调查。
+4. D5 评估需要回答：专家发现能否区分灰区中的欺诈与正常交易（D3 抽样显示"卡被盗刷"最难区分）。
 
 ## 迭代记录
 
@@ -162,3 +164,16 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - 新增 `route`、`eval route`、`data calibrate` 命令；`data build` 结束后自动校准。
 - 新增 `gateway.py` 与 `POST /v3/transactions`：可选 API Key、金额与时间规范化后哈希、`transaction_id` 幂等（重放标记 `idempotent_replay`，内容不同返回 409，并发写入用 `INSERT OR IGNORE`）。已用 uvicorn + curl 实测首次请求、重试、篡改三种情况。
 - 新增 10 项 D2 测试；60 项离线测试、ruff、mypy 通过，连续 20 次重跑无失败。
+
+### 2026-12-15 — D3 多 Agent 调查
+
+- 新增 `investigation.py`：LangGraph 图 `plan → Send×N run_expert → assess_coverage`，未覆盖领域带反馈补查，最多 2 轮，整体时间预算 120 秒（截止时间用墙钟时间，便于 D4 接入 checkpoint）。
+- 4 个领域专家，各自只拿到本领域工具；工具通过闭包绑定被调查交易，无参数，模型只能选择查哪一项。
+- 证据账本：每次工具调用生成 `evidence_ref`，路由因子以 `route:<factor_id>` 作为可引用证据；引用不存在或为空的发现被丢弃并计入 `rejected_findings`。
+- 专家用手写有界循环（每专家 ≤3 次工具调用，超限后只绑定 `SubmitFindings` 并 `tool_choice=required`）；查阅源码确认 `ToolCallLimitMiddleware` 在不指定工具名时会统计结构化输出那次调用，因此未采用。
+- 降级：专家异常 → `FAILED`，超时 → `TIMEOUT`，下一轮带失败反馈重试；主管失败退回确定性规划；报告记录 `degraded_reasons`。配置错误（缺 Key）仍直接抛出。
+- 报告包含规划、每轮专家报告与证据、覆盖率、收敛原因、LLM/工具调用次数、token 用量（`get_usage_metadata_callback`）、耗时。
+- 新增 `investigate-v3` 命令（实时打印规划、专家发现、收敛）和 `case_search.py`（RAG 扩展口，不实现）。
+- 新增 8 项离线测试（引用校验、工具绑定时间点、用脚本化假模型测试工具预算与强制提交、Mock 全流程覆盖、失败/超时重试降级、主管回退与轮数上限、缺 Key 报错）和 1 项 DeepSeek 真实调用测试；68 项离线测试、ruff、mypy 通过。
+- DeepSeek `deepseek-flash` 实测：盗号场景 1 轮完成，7 次 LLM 调用、约 9.8k tokens、约 10 秒，行为专家发现了路由规则没有覆盖的证据（近 10 笔交易都用另一台手机）；误报陷阱场景能找到反向证据。8 笔灰区交易抽样：0 降级、0 引用被丢弃、覆盖率均为 100%，平均约 9k tokens、14 秒。
+- 已知问题：引用校验只检查 ref 是否存在；实测有结论引用了错误的工具结果（地理专家把不可能旅行的计算归到用户画像 ref 上），留给 D4 Critic。

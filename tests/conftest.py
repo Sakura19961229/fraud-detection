@@ -7,7 +7,8 @@ import pytest
 
 from fraud_detection.config import Settings
 from fraud_detection.data_builder import BuildOptions, build_database
-from fraud_detection.repositories import JsonFraudRepository
+from fraud_detection.repositories import JsonFraudRepository, SqliteFraudRepository
+from fraud_detection.scorecard import calibrate, save_calibration
 
 
 @pytest.fixture(autouse=True)
@@ -124,3 +125,9 @@ def built_db(tmp_path: Path) -> Path:
     db_path = tmp_path / "fraud.db"
     build_database(BuildOptions(source=source, db_path=db_path, users=None, seed=7, cutoff=CUTOFF))
     return db_path
+
+
+@pytest.fixture
+def calibrated_db(built_db: Path) -> Path:
+    save_calibration(built_db, calibrate(built_db, SqliteFraudRepository(built_db)))
+    return built_db

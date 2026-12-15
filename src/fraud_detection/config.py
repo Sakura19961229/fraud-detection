@@ -78,6 +78,10 @@ class Settings(BaseSettings):
     workflow_page_size: int = Field(default=20, ge=1, le=100)
     workflow_max_page_size: int = Field(default=100, ge=1, le=500)
     workflow_max_retries: int = Field(default=3, ge=0, le=20)
+    investigation_max_rounds: int = Field(default=2, ge=1, le=5)
+    expert_max_tool_calls: int = Field(default=3, ge=1, le=10)
+    expert_timeout_seconds: float = Field(default=45.0, gt=0)
+    investigation_timeout_seconds: float = Field(default=120.0, gt=0)
     # Empty list disables gateway authentication (local development only).
     gateway_api_keys: list[SecretStr] = Field(default_factory=list)
 

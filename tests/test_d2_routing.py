@@ -17,10 +17,8 @@ from fraud_detection.router import Router, evaluate_routing
 from fraud_detection.scorecard import (
     _pick_thresholds,
     _Scored,
-    calibrate,
     collect_features,
     load_calibration,
-    save_calibration,
     score_snapshot,
 )
 from fraud_detection.tools import build_drilldown_tools
@@ -145,12 +143,6 @@ def test_threshold_picker_respects_review_budget() -> None:
     # A 5% review budget forces the threshold up and accepts the extra leak.
     allow, block, binding, _ = _pick_thresholds(scored, 0.2, 0.99, 0.05)
     assert (allow, block, binding) == (21, None, "review_budget")
-
-
-@pytest.fixture
-def calibrated_db(built_db: Path) -> Path:
-    save_calibration(built_db, calibrate(built_db, SqliteFraudRepository(built_db)))
-    return built_db
 
 
 def test_calibration_round_trip_and_routing(calibrated_db: Path) -> None:
