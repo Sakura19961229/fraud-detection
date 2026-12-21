@@ -197,3 +197,47 @@ def test_live_deepseek_multi_agent_investigation_smoke(tmp_path: Path) -> None:
     assert report.valid_findings > 0
     assert report.coverage > 0
     assert report.token_usage["total_tokens"] > 0
+
+
+@pytest.mark.live
+@pytest.mark.skipif(
+    Settings().deepseek_api_key is None or not Settings().fraud_db_path.is_file(),
+    reason="deepseek_api_key or the built SQLite dataset is not available",
+)
+def test_live_deepseek_decision_workflow_smoke(tmp_path: Path) -> None:
+    import asyncio
+
+    from fraud_detection.decision import DecisionResult, DecisionService, DecisionStatus
+    from fraud_detection.features import SqliteFeatureStore
+    from fraud_detection.repositories import SqliteFraudRepository
+    from fraud_detection.router import Router
+    from fraud_detection.scorecard import load_calibration
+
+    settings = Settings(
+        agent_mode="live",
+        llm_provider="deepseek",
+        log_file=tmp_path / "live-d4.log",
+        checkpoint_db_path=tmp_path / "live-d4.db",
+    )
+    db = settings.fraud_db_path
+    repository = SqliteFraudRepository(db)
+    store = SqliteFeatureStore(db)
+    service = DecisionService(
+        settings, repository, store, Router(repository, store, load_calibration(db))
+    )
+    scenario = repository.get_scenario("replay_legit_travel")
+    assert scenario is not None
+
+    async def run() -> DecisionResult:
+        try:
+            return await service.decide(scenario.transaction)
+        finally:
+            await service.close()
+
+    result = asyncio.run(run())
+    assert result.critic is not None and result.critic.llm_reviewed
+    assert result.status in {
+        DecisionStatus.COMPLETED,
+        DecisionStatus.PENDING_OTP,
+        DecisionStatus.PENDING_REVIEW,
+    }

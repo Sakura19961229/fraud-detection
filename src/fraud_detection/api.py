@@ -1,6 +1,8 @@
 """FastAPI entry point."""
 
+import asyncio
 import json
+import logging
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,6 +15,15 @@ from fastapi.responses import StreamingResponse
 
 from fraud_detection.agent import ConfigurationError, UpstreamAgentError
 from fraud_detection.config import Settings, get_settings
+from fraud_detection.decision import (
+    DecisionConflictError,
+    DecisionNotFoundError,
+    DecisionResult,
+    DecisionService,
+    OtpInput,
+    PendingDecision,
+    ReviewInput,
+)
 from fraud_detection.features import SqliteFeatureStore
 from fraud_detection.gateway import (
     Gateway,
@@ -45,19 +56,28 @@ from fraud_detection.scorecard import load_calibration
 from fraud_detection.service import InvestigationService
 from fraud_detection.workflow_store import WorkflowConflictError, WorkflowNotFoundError
 
+logger = logging.getLogger("fraud_detection.api")
 
-def _build_gateway(settings: Settings) -> tuple[Gateway | None, str]:
+
+def _build_v3(
+    settings: Settings,
+) -> tuple[Gateway | None, DecisionService | None, str]:
+    """Gateway and decision service share one router; either may be unavailable."""
     if settings.data_backend != "sqlite":
-        return None, "网关需要 sqlite 数据源，请在 config.json 设置 data_backend 为 sqlite"
+        return None, None, "网关需要 sqlite 数据源，请在 config.json 设置 data_backend 为 sqlite"
     try:
-        router = Router(
-            SqliteFraudRepository(settings.fraud_db_path),
-            SqliteFeatureStore(settings.fraud_db_path),
-            load_calibration(settings.fraud_db_path),
-        )
+        repository = SqliteFraudRepository(settings.fraud_db_path)
+        store = SqliteFeatureStore(settings.fraud_db_path)
+        router = Router(repository, store, load_calibration(settings.fraud_db_path))
     except (FileNotFoundError, LookupError) as exc:
-        return None, str(exc)
-    return Gateway(router, GatewayStore(settings.checkpoint_db_path)), ""
+        return None, None, str(exc)
+    gateway = Gateway(router, GatewayStore(settings.checkpoint_db_path))
+    try:
+        decisions = DecisionService(settings, repository, store, router)
+    except ConfigurationError as exc:
+        # Routing still works; only the investigation of gray-zone transactions is unavailable.
+        return gateway, None, f"调查服务不可用：{exc}"
+    return gateway, decisions, ""
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -66,13 +86,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     repository = build_repository(active_settings)
     service = InvestigationService(active_settings, repository)
     phase2_service = Phase2Service(active_settings, repository)
-    gateway, gateway_error = _build_gateway(active_settings)
+    gateway, decision_service, v3_error = _build_v3(active_settings)
+    background: set[asyncio.Task[DecisionResult]] = set()
+
+    async def run_decision(transaction: Transaction, accepted: DecisionResult) -> DecisionResult:
+        assert decision_service is not None
+        try:
+            return await decision_service.execute(accepted, transaction)
+        except Exception:
+            logger.exception("background decision failed for %s", transaction.transaction_id)
+            raise
+
+    def require_decisions() -> DecisionService:
+        if decision_service is None:
+            raise HTTPException(status_code=503, detail=v3_error)
+        return decision_service
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
+            for task in list(background):
+                task.cancel()
+            await asyncio.gather(*background, return_exceptions=True)
+            if decision_service is not None:
+                await decision_service.close()
             await phase2_service.close()
 
     application = FastAPI(
@@ -91,20 +130,77 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return HealthResponse(mode=active_settings.agent_mode, model=model)
 
+    def check_api_key(x_api_key: str | None) -> None:
+        allowed = [key.get_secret_value() for key in active_settings.gateway_api_keys]
+        if allowed and not any(secrets.compare_digest(x_api_key or "", key) for key in allowed):
+            raise HTTPException(status_code=401, detail="缺少或错误的 X-API-Key")
+
     @application.post("/v3/transactions", response_model=GatewayResponse)
     async def submit_transaction(
         transaction: Transaction, x_api_key: str | None = Header(default=None)
     ) -> GatewayResponse:
-        """网关入口：认证、幂等，并在毫秒级给出放行 / 拦截 / 待调查的分流结果。"""
-        allowed = [key.get_secret_value() for key in active_settings.gateway_api_keys]
-        if allowed and not any(secrets.compare_digest(x_api_key or "", key) for key in allowed):
-            raise HTTPException(status_code=401, detail="缺少或错误的 X-API-Key")
+        """网关入口：认证、幂等，毫秒级分流；灰区交易在后台启动多 Agent 调查。"""
+        check_api_key(x_api_key)
         if gateway is None:
-            raise HTTPException(status_code=503, detail=gateway_error)
+            raise HTTPException(status_code=503, detail=v3_error)
         try:
-            return await gateway.submit(transaction)
+            response = await gateway.submit(transaction)
         except IdempotencyConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if decision_service is not None:
+            # The record exists before we answer, so clients can poll immediately;
+            # the investigation itself runs in the background (near-real-time segment).
+            accepted, needs_run = await decision_service.accept(transaction, response.route)
+            if needs_run:
+                task = asyncio.create_task(run_decision(transaction, accepted))
+                background.add(task)
+                task.add_done_callback(background.discard)
+        return response
+
+    @application.get("/v3/investigations/{transaction_id}", response_model=DecisionResult)
+    async def get_decision(
+        transaction_id: str, x_api_key: str | None = Header(default=None)
+    ) -> DecisionResult:
+        """查询交易的决策状态：调查中、待 OTP、待人工复核或已完成。"""
+        check_api_key(x_api_key)
+        try:
+            return await require_decisions().get(transaction_id)
+        except DecisionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @application.post("/v3/investigations/{transaction_id}/otp", response_model=DecisionResult)
+    async def submit_otp(
+        transaction_id: str, answer: OtpInput, x_api_key: str | None = Header(default=None)
+    ) -> DecisionResult:
+        """提交持卡人 OTP 验证结果，从 checkpoint 恢复工作流。"""
+        check_api_key(x_api_key)
+        try:
+            return await require_decisions().submit_otp(transaction_id, answer)
+        except DecisionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DecisionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.post("/v3/investigations/{transaction_id}/review", response_model=DecisionResult)
+    async def submit_review(
+        transaction_id: str, answer: ReviewInput, x_api_key: str | None = Header(default=None)
+    ) -> DecisionResult:
+        """提交人工复核结论（APPROVE / REJECT），从 checkpoint 恢复工作流。"""
+        check_api_key(x_api_key)
+        try:
+            return await require_decisions().submit_review(transaction_id, answer)
+        except DecisionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DecisionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.get("/v3/reviews", response_model=list[PendingDecision])
+    async def list_v3_reviews(
+        limit: int = Query(default=20, ge=1, le=100), x_api_key: str | None = Header(default=None)
+    ) -> list[PendingDecision]:
+        """待 OTP 与待人工复核的交易队列。"""
+        check_api_key(x_api_key)
+        return await require_decisions().list_pending(limit)
 
     @application.post("/v1/investigations", response_model=InvestigationResult)
     def investigate(transaction: Transaction) -> InvestigationResult:

@@ -82,6 +82,11 @@ class Settings(BaseSettings):
     expert_max_tool_calls: int = Field(default=3, ge=1, le=10)
     expert_timeout_seconds: float = Field(default=45.0, gt=0)
     investigation_timeout_seconds: float = Field(default=120.0, gt=0)
+    decision_allow_below: int = Field(default=40, ge=0, le=100)
+    decision_otp_below: int = Field(default=70, ge=0, le=100)
+    decision_decline_at: int = Field(default=85, ge=0, le=100)
+    decision_min_confidence: float = Field(default=0.75, ge=0, le=1)
+    critic_llm_enabled: bool = True
     # Empty list disables gateway authentication (local development only).
     gateway_api_keys: list[SecretStr] = Field(default_factory=list)
 

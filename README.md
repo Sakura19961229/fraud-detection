@@ -177,6 +177,30 @@ uv run fraud-detection investigate-v3 --scenario replay_account_takeover --mode 
 
 RAG 不在本项目实现：证据以结构化数据为主，时间点工具比向量检索更准确。`case_search.py` 预留了 `CaseSearchPort` 接口，需要接入投诉、客服记录等非结构化数据时，可以作为专家的一个证据工具。
 
+## 融合、复核与决策（灰区交易的完整闭环）
+
+```text
+investigate → fuse → critique → decide ─┬─ ALLOW / DECLINE ──────────────────────┐
+                                        ├─ STEP_UP_OTP → otp_challenge（interrupt）┤→ finalize
+                                        └─ HUMAN_REVIEW → human_review（interrupt）┘
+```
+
+- **评分融合**（`fusion.py`，确定性公式）：专家每条新证据按严重度计分（HIGH 15 / MEDIUM 8 / LOW 4 / INFO 2），单个领域风险封顶 25、反向证据封顶 15，总调整幅度 ±30，加到路由分上。引用了路由因子的发现视为复述，不重复计分；调查降级时保留路由分并转人工。
+- **四档决策**：融合分 < 40 放行；40–69 要求 OTP 验证；≥ 85 且证据覆盖率 ≥ 75% 拒绝；其余高分转人工。阈值都在 `config.json` 中配置。
+- **Critic**（`critic.py`）：规则逐条核对结论中的数字是否出现在所引用的证据里（区分"引用错位"和"无依据"）；live 模式再由独立的 LLM 复核员给问题归类（无依据 / 矛盾 / 夸大）。Critic 不打分，只能把决策升级为人工复核；只有当去掉被质疑的发现后决策档位会改变时，质疑才算实质性问题。复核失败时按质疑处理。
+- **中断与恢复**：OTP 和人工复核使用 LangGraph `interrupt`，checkpoint 存在 SQLite（`thread_id = v3:<transaction_id>`）。重启进程后仍可恢复；状态通过原子 claim 防止重复提交；FAILED 的运行从断点续跑。
+- **闭环**：每笔决策完成时，在同一个 SQLite 事务里写入决策记录、`feedback` 行和 `events` outbox 事件。`feedback backfill` 用数据集真实标签模拟事后拒付确认；`feedback stats` 按决策来源（路由 / 调查 / OTP / 人工）统计放行与拒绝的对错。
+
+```bash
+uv run fraud-detection decide --scenario replay_stolen_card --mode live
+uv run fraud-detection reviews
+uv run fraud-detection resume <transaction_id> --otp fail
+uv run fraud-detection resume <transaction_id> --review reject --reviewer analyst-01 --reason "电话核实非本人"
+uv run fraud-detection feedback backfill && uv run fraud-detection feedback stats
+```
+
+API：`POST /v3/transactions` 对灰区交易同步登记决策记录，然后在后台运行调查；客户端轮询 `GET /v3/investigations/{transaction_id}`，再通过 `POST .../otp`（`{"passed": true}`）或 `POST .../review`（`{"action": "APPROVE", "reviewer_id": "...", "reason": "..."}`）推进；`GET /v3/reviews` 返回待处理队列。后台任务运行在进程内，限单个 Uvicorn worker。
+
 ## CLI 使用
 
 列出内置场景：

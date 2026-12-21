@@ -13,7 +13,16 @@ from pydantic import ValidationError
 from fraud_detection.agent import ConfigurationError, UpstreamAgentError
 from fraud_detection.config import Settings
 from fraud_detection.data_builder import DEFAULT_CUTOFF, BuildOptions, build_database
+from fraud_detection.decision import (
+    DecisionConflictError,
+    DecisionResult,
+    DecisionService,
+    DecisionStatus,
+    OtpInput,
+    ReviewInput,
+)
 from fraud_detection.features import SqliteFeatureStore
+from fraud_detection.feedback import backfill_labels, feedback_stats
 from fraud_detection.investigation import DOMAIN_LABELS, ExpertReport, MultiAgentInvestigator
 from fraud_detection.logging_config import setup_logging
 from fraud_detection.models import Transaction
@@ -31,6 +40,8 @@ data_app = typer.Typer(no_args_is_help=True, help="构建与查看本地 SQLite 
 app.add_typer(data_app, name="data")
 eval_app = typer.Typer(no_args_is_help=True, help="离线评估")
 app.add_typer(eval_app, name="eval")
+feedback_app = typer.Typer(no_args_is_help=True, help="反馈闭环：标签回填与统计")
+app.add_typer(feedback_app, name="feedback")
 
 
 def _components(
@@ -217,6 +228,174 @@ def investigate_v3(
     )
     if show_json:
         typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+
+
+def _decision_service(settings: Settings) -> DecisionService:
+    router, repository = _sqlite_router(settings)
+    try:
+        return DecisionService(
+            settings, repository, SqliteFeatureStore(settings.fraud_db_path), router
+        )
+    except ConfigurationError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
+def _print_decision(result: DecisionResult, show_json: bool) -> None:
+    typer.echo(f"[路由] {result.lane} 评分 {result.route.score}")
+    if result.investigation is not None:
+        report = result.investigation
+        typer.echo(
+            f"[调查] 领域 {', '.join(report.covered_domains)}，覆盖率 {report.coverage:.0%}，"
+            f"有效发现 {report.valid_findings} 条，降级={report.degraded}"
+        )
+    if result.fusion is not None:
+        fusion = result.fusion
+        parts = ", ".join(f"{c.domain}{c.net:+d}" for c in fusion.contributions)
+        typer.echo(
+            f"[融合] {fusion.route_score} {fusion.evidence_adjustment:+d}（{parts}）"
+            f" = {fusion.final_score}"
+        )
+    if result.critic is not None:
+        critic = result.critic
+        typer.echo(
+            f"[复核] {'通过' if critic.passed else '质疑'}，检查 {critic.checked_findings} 条，"
+            f"问题 {len(critic.issues)} 个，LLM 复核={critic.llm_reviewed}"
+        )
+        for issue in critic.issues:
+            typer.echo(f"    - [{issue.kind}] {issue.domain}#{issue.finding_index}: {issue.detail}")
+    for reason in result.tier_reasons:
+        typer.echo(f"[建议] {result.recommended_tier or result.lane}：{reason}")
+    typer.echo(
+        f"[状态] {result.status} 结论={result.outcome} 来源={result.decision_source}"
+        + (f" 错误={result.error}" if result.error else "")
+    )
+    if result.status == DecisionStatus.PENDING_OTP:
+        typer.echo(
+            f"  → 提交 OTP 结果：fraud-detection resume {result.transaction_id} --otp pass|fail"
+        )
+    elif result.status == DecisionStatus.PENDING_REVIEW:
+        typer.echo(
+            f"  → 人工复核：fraud-detection resume {result.transaction_id} "
+            "--review approve|reject --reviewer <id> --reason <理由>"
+        )
+    if show_json:
+        typer.echo(json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2))
+
+
+@app.command("decide")
+def decide(
+    scenario: Annotated[str | None, typer.Option(help="内置场景名称")] = None,
+    input_file: Annotated[Path | None, typer.Option(help="交易 JSON 文件")] = None,
+    mode: Annotated[Literal["mock", "live"] | None, typer.Option(help="临时选择模式")] = None,
+    show_json: Annotated[bool, typer.Option("--json", help="输出完整结果 JSON")] = False,
+) -> None:
+    """完整决策：路由 → 多 Agent 调查 → 融合 → 复核 → 放行 / OTP / 拒绝 / 转人工。"""
+    settings = Settings()
+    if mode is not None:
+        settings = Settings(**{**settings.model_dump(), "agent_mode": mode})
+    setup_logging(settings)
+    if bool(scenario) == bool(input_file):
+        raise typer.BadParameter("必须且只能指定 --scenario 或 --input-file")
+    service = _decision_service(settings)
+    repository = SqliteFraudRepository(settings.fraud_db_path)
+    if scenario:
+        selected = repository.get_scenario(scenario)
+        if selected is None:
+            raise typer.BadParameter(f"未知场景：{scenario}")
+        transaction = selected.transaction
+    else:
+        assert input_file is not None
+        with input_file.open(encoding="utf-8") as handle:
+            transaction = Transaction.model_validate(json.load(handle))
+
+    async def run() -> DecisionResult:
+        try:
+            return await service.decide(transaction)
+        finally:
+            await service.close()
+
+    _print_decision(asyncio.run(run()), show_json)
+
+
+@app.command("resume")
+def resume(
+    transaction_id: Annotated[str, typer.Argument(help="待处理交易 ID")],
+    otp: Annotated[Literal["pass", "fail"] | None, typer.Option(help="OTP 验证结果")] = None,
+    review: Annotated[
+        Literal["approve", "reject"] | None, typer.Option(help="人工复核结论")
+    ] = None,
+    reviewer: Annotated[str | None, typer.Option(help="复核人 ID")] = None,
+    reason: Annotated[str | None, typer.Option(help="复核理由")] = None,
+    show_json: Annotated[bool, typer.Option("--json", help="输出完整结果 JSON")] = False,
+) -> None:
+    """为暂停中的交易提交 OTP 结果或人工复核结论，从 checkpoint 恢复工作流。"""
+    if (otp is None) == (review is None):
+        raise typer.BadParameter("必须且只能指定 --otp 或 --review")
+    if review is not None and not (reviewer and reason):
+        raise typer.BadParameter("人工复核需要 --reviewer 和 --reason")
+    settings = Settings()
+    setup_logging(settings)
+    service = _decision_service(settings)
+
+    async def run() -> DecisionResult:
+        try:
+            if otp is not None:
+                return await service.submit_otp(transaction_id, OtpInput(passed=otp == "pass"))
+            assert review is not None and reviewer and reason
+            answer = ReviewInput(
+                action="APPROVE" if review == "approve" else "REJECT",
+                reviewer_id=reviewer,
+                reason=reason,
+            )
+            return await service.submit_review(transaction_id, answer)
+        finally:
+            await service.close()
+
+    try:
+        _print_decision(asyncio.run(run()), show_json)
+    except (DecisionConflictError, LookupError) as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("reviews")
+def list_reviews(
+    limit: Annotated[int, typer.Option(help="最多显示条数")] = 20,
+) -> None:
+    """列出等待 OTP 或人工复核的交易。"""
+    settings = Settings()
+    service = _decision_service(settings)
+
+    async def run() -> list[Any]:
+        try:
+            return await service.list_pending(limit)
+        finally:
+            await service.close()
+
+    items = asyncio.run(run())
+    if not items:
+        typer.echo("没有待处理的交易")
+    for item in items:
+        typer.echo(
+            f"{item.transaction_id} {item.status} 融合分={item.final_score} "
+            f"{'；'.join(item.tier_reasons)}"
+        )
+
+
+@feedback_app.command("backfill")
+def feedback_backfill() -> None:
+    """用数据集真实标签回填反馈表的 confirmed_label（模拟事后拒付确认）。"""
+    settings = Settings()
+    count = backfill_labels(settings.checkpoint_db_path, settings.fraud_db_path)
+    typer.echo(f"已回填 {count} 条标签")
+
+
+@feedback_app.command("stats")
+def feedback_summary() -> None:
+    """按决策来源统计：放行/拒绝 × 欺诈/正常。"""
+    stats = feedback_stats(Settings().checkpoint_db_path)
+    typer.echo(json.dumps(stats, ensure_ascii=False, indent=2))
 
 
 @eval_app.command("route")

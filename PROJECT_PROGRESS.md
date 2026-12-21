@@ -45,7 +45,7 @@
 | D1 | 真实规模数据层：Sparkov + 合成设备层、欺诈模式与误报陷阱注入、SQLite 仓储、按时间点查询；预留反馈/事件/画像版本接口 | 已完成 |
 | D2 | 确定性下钻工具（不可能旅行、交易频率、设备共用/关联账户、商户近期拒付、试卡模式）；基于 history 重新校准规则；路由层；网关幂等 | 已完成 |
 | D3 | 4 个子 Agent + 有界 Orchestrator（LangGraph 子图 + `Send` 并行）、引用校验、超时降级 | 已完成 |
-| D4 | 评分融合、Critic、OTP/转人工 interrupt、feedback 写入（最小闭环） | 未开始 |
+| D4 | 评分融合、Critic、OTP/转人工 interrupt、feedback 写入（最小闭环） | 已完成 |
 | D5 | 评估：replay 分层抽样，对比纯规则 / 单 Agent / 多 Agent+Critic 的召回、误报、复核率、引用准确率、延迟、成本；接入 Langfuse | 未开始 |
 | D6 | Streamlit 审核工作台（调查时间线 + 人工审批）、Docker Compose | 未开始 |
 | D7 | README（架构图、评估表、Demo GIF）、简历要点与面试问答 | 未开始 |
@@ -74,6 +74,7 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - D1 数据层：Sparkov 构建器、`data build/stats` 命令、`SqliteFraudRepository`、时间点查询、7 个 replay 场景、反馈/outbox 表预留。
 - D2 快速路由：5 个按时间点计算的下钻特征与对应 LangChain 工具、15 因子数据校准评分卡、3 条硬规则、带调查预算的阈值选择、`route` / `eval route` / `data calibrate` 命令、`POST /v3/transactions` 网关（API Key、规范化、幂等）。
 - D3 多 Agent 调查：LLM 主管规划 + 4 个领域专家并行（`Send`），工具绑定交易时间点，`evidence_ref` 引用校验，每专家 ≤3 次工具调用，≤2 轮覆盖率收敛，专家失败/超时降级重试，`investigate-v3` 命令。
+- D4 决策闭环：确定性评分融合（只计新证据）、四档决策、规则 + LLM 双层 Critic 与实质性检验、OTP / 人工复核 interrupt + checkpoint、决策记录 / 反馈 / outbox 同事务写入、标签回填与按来源统计、`decide` / `resume` / `reviews` / `feedback` 命令与 `/v3` 决策 API。
 
 ## 当前技术决策与限制
 
@@ -86,10 +87,10 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 
 ## 下一步工作
 
-1. D4 评分融合：把专家发现（方向、严重度、领域覆盖）与路由分用确定性公式合成最终分数；`degraded` 时退回路由分并转人工。
-2. D4 Critic：现有校验只保证引用的 ref 存在，不保证 ref 的内容支撑结论（D3 实测出现过结论引用了错误工具结果的情况）。Critic 需逐条核对"结论 ↔ 被引用证据"，只能把决策升级为转人工。
-3. D4 决策与闭环：放行 / OTP / 拒绝 / 转人工，OTP 与转人工使用 interrupt + checkpoint；人工结论写入 `feedback`；网关 `PENDING_INVESTIGATION` 接入调查。
-4. D5 评估需要回答：专家发现能否区分灰区中的欺诈与正常交易（D3 抽样显示"卡被盗刷"最难区分）。
+1. D5 评估：在 replay 灰区分层抽样，对比纯规则 / 单 Agent / 多 Agent / 多 Agent + Critic 的拒绝精度、漏放、OTP 与人工复核比例、引用问题率、延迟和 token 成本；OTP 结果按"正常用户通过、盗刷者失败"模拟。
+2. D5：用评估结果校准融合权重与四档阈值（目前是 `fusion-v1` 固定参数，未经数据校准）；接入 Langfuse 追踪。
+3. LLM Critic 仍有噪声（会对换算、口径类表述提出质疑），需在评估中量化质疑率和实质性质疑率。
+4. 进程重启时停在 `INVESTIGATING` / `RESUMING` 的记录不会自动续跑，需要补一个启动时的恢复扫描。
 
 ## 迭代记录
 
@@ -177,3 +178,14 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - 新增 8 项离线测试（引用校验、工具绑定时间点、用脚本化假模型测试工具预算与强制提交、Mock 全流程覆盖、失败/超时重试降级、主管回退与轮数上限、缺 Key 报错）和 1 项 DeepSeek 真实调用测试；68 项离线测试、ruff、mypy 通过。
 - DeepSeek `deepseek-flash` 实测：盗号场景 1 轮完成，7 次 LLM 调用、约 9.8k tokens、约 10 秒，行为专家发现了路由规则没有覆盖的证据（近 10 笔交易都用另一台手机）；误报陷阱场景能找到反向证据。8 笔灰区交易抽样：0 降级、0 引用被丢弃、覆盖率均为 100%，平均约 9k tokens、14 秒。
 - 已知问题：引用校验只检查 ref 是否存在；实测有结论引用了错误的工具结果（地理专家把不可能旅行的计算归到用户画像 ref 上），留给 D4 Critic。
+
+### 2026-12-16 — D4 融合、复核与决策闭环
+
+- 新增 `fusion.py`：`fusion-v1` 确定性融合，领域封顶（风险 25 / 反向 15）与总幅度 ±30；引用路由因子的发现视为复述不计分；调查降级时保留路由分并转人工。四档决策：放行 / OTP / 拒绝（还要求覆盖率 ≥ 75%）/ 人工，阈值可配置。
+- 新增 `critic.py`：规则核对结论中的数字是否在被引用证据中（结论侧严格提取，证据侧宽松提取；窗口、分位数等系统常量与倍数、百分比等派生量不核对）；live 模式加独立 LLM 复核员，问题需归类，且不能引用不存在的发现。实质性检验：去掉被质疑的发现重新融合，档位改变才升级人工；复核失败按质疑处理。
+- 新增 `decision.py`：LangGraph `investigate → fuse → critique → decide → otp_challenge / human_review → finalize`，`AsyncSqliteSaver` checkpoint；`accept`（同步登记）与 `execute`（运行图）拆分，避免客户端轮询时出现 404 的竞态；原子 claim 防止重复恢复；FAILED 从断点续跑；状态中只存 JSON 值，避免 checkpoint 反序列化自定义类型的告警。
+- 完成时决策记录、`feedback`、`events` outbox 同事务写入；`feedback` 表做加列迁移（兼容 D1 已创建的旧表），DDL 从 `WorkflowStore` 移到 `DecisionStore`。
+- 新增 `feedback.py`（真实标签回填与按来源统计）、`decide` / `resume` / `reviews` / `feedback backfill|stats` 命令、`/v3/investigations/*` 与 `/v3/reviews` API；网关对灰区交易在后台启动调查。
+- DeepSeek 实测中发现并修复：LLM 复核员误报多（未把交易本身作为已知事实、把认为成立的结论也列出来），导致 4 笔全部转人工；专家复述路由因子时引用工具证据造成重复计分，把两个误报陷阱从 29 / 33 分推到 41 / 51 分；规则核对中时间戳数字提取不一致。修复后两个误报陷阱被正确放行，账户被盗场景 79 分转人工复核。
+- 真实服务 + curl 验证：网关立即返回待调查 → 后台调查约 12 秒 → 融合 71-16=55 → 待 OTP → 提交 OTP 失败 → 拒绝；重复提交返回 409；反馈与 outbox 事件已写入。
+- 新增 16 项离线测试（融合计分、档位映射、规则核对分类、LLM 复核员不能凭空引用、实质性检验、自动放行写入反馈与 outbox、OTP 跨实例恢复与重复提交、人工复核与幂等、FAILED 续跑、标签回填统计、API 后台调查全链路）与 1 项 DeepSeek 真实调用测试；84 项离线测试、ruff、mypy 通过，连续 15 次重跑无失败。
