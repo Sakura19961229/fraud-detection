@@ -124,12 +124,59 @@ def test_fusion_ignores_restated_router_factors_and_caps_domains() -> None:
             ExpertDomain.MERCHANT: [f(MITIGATING, Severity.MEDIUM, "merchant#1")],
         },
     )
-    fusion = fuse(route, report)
-    by_domain = {item.domain: item for item in fusion.contributions}
+    v1 = fuse(route, report, version="fusion-v1")
+    by_domain = {item.domain: item for item in v1.contributions}
     assert by_domain[ExpertDomain.DEVICE].risk_points == 25
     assert by_domain[ExpertDomain.DEVICE].restated_findings == 1
     assert by_domain[ExpertDomain.MERCHANT].net == -8
-    assert fusion.final_score == 50 + 25 - 8
+    assert v1.final_score == 50 + 25 - 8
+    # v2: the merchant domain has no risk to offset, so its mitigation counts for nothing.
+    v2 = fuse(route, report, version="fusion-v2")
+    assert v2.final_score == 50 + 25
+    # v3 (default): one vote per domain, the strongest device finding (HIGH = 15) only.
+    v3 = fuse(route, report)
+    assert v3.version == "fusion-v3"
+    assert v3.final_score == 50 + 15
+
+
+def test_fusion_v2_mitigation_only_offsets_its_own_domain() -> None:
+    """Stolen card: unusual amount, but own device and usual country."""
+    from fraud_detection.phase2_models import RiskFactor
+
+    def factor(factor_id: str, category: str, points: int) -> RiskFactor:
+        return RiskFactor(
+            factor_id=factor_id,
+            category=category,
+            direction=RISK,
+            severity=Severity.MEDIUM,
+            score_delta=points,
+            description=factor_id,
+            source_tools=["router"],
+        )
+
+    route = make_route(68).model_copy(
+        update={
+            "factors": [
+                factor("amount_above_p95", "amount", 25),
+                factor("device_new_for_user", "device", 10),
+            ]
+        }
+    )
+    report = make_report(
+        route,
+        {
+            ExpertDomain.DEVICE: [f(MITIGATING, Severity.HIGH, "device#1")],  # 15 points
+            ExpertDomain.GEO: [f(MITIGATING, Severity.HIGH, "geo#1")],
+            ExpertDomain.MERCHANT: [f(MITIGATING, Severity.HIGH, "merchant#1")],
+        },
+    )
+    assert fuse(route, report, version="fusion-v1").final_score == 68 - 30
+    v2 = fuse(route, report, version="fusion-v2")
+    by_domain = {item.domain: item for item in v2.contributions}
+    # Device mitigation may cancel the device router points (10), geo/merchant have nothing.
+    assert by_domain[ExpertDomain.DEVICE].mitigating_points == 10
+    assert by_domain[ExpertDomain.GEO].mitigating_points == 0
+    assert v2.final_score == 58
 
 
 def test_degraded_investigation_keeps_router_score_and_goes_to_human() -> None:

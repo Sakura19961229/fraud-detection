@@ -30,19 +30,23 @@ from fraud_detection.agent import ConfigurationError
 from fraud_detection.config import Settings
 from fraud_detection.critic import (
     CriticVerdict,
-    LiveLlmCritic,
     LlmCritic,
     assess_materiality,
+    build_llm_critic,
     review,
 )
 from fraud_detection.features import SqliteFeatureStore
 from fraud_detection.fusion import FusionResult, Tier, fuse, recommend
-from fraud_detection.investigation import InvestigationReport, MultiAgentInvestigator
-from fraud_detection.llm import LlmConfigurationError, build_chat_model
+from fraud_detection.investigation import (
+    InvestigationReport,
+    MultiAgentInvestigator,
+    SingleAgentInvestigator,
+)
 from fraud_detection.models import Transaction
 from fraud_detection.repositories import FraudRepository
 from fraud_detection.router import RouteDecision, RouteLane, Router
 from fraud_detection.service import DISCLAIMER
+from fraud_detection.tracing import Tracing
 
 logger = logging.getLogger("fraud_detection.decision")
 
@@ -281,6 +285,15 @@ class DecisionStore:
             )
             await connection.commit()
 
+    async def list_stuck(self) -> list[DecisionResult]:
+        async with aiosqlite.connect(self._path) as connection:
+            cursor = await connection.execute(
+                "SELECT result_json FROM decision_runs WHERE status IN (?, ?)",
+                (DecisionStatus.INVESTIGATING, DecisionStatus.RESUMING),
+            )
+            rows = await cursor.fetchall()
+        return [DecisionResult.model_validate_json(str(row[0])) for row in rows]
+
     async def list_pending(self, limit: int) -> list[PendingDecision]:
         async with aiosqlite.connect(self._path) as connection:
             cursor = await connection.execute(
@@ -443,21 +456,20 @@ class DecisionService:
         *,
         investigator: Investigator | None = None,
         llm_critic: LlmCritic | None = None,
+        tracing: Tracing | None = None,
     ) -> None:
         self._settings = settings
+        self._tracing = tracing or Tracing(settings)
         self._router = router
-        self._investigator = investigator or MultiAgentInvestigator(
-            settings, repository, store, router
-        )
-        if llm_critic is None and settings.agent_mode == "live" and settings.critic_llm_enabled:
-            try:
-                model = build_chat_model(settings)
-            except LlmConfigurationError as exc:
-                raise ConfigurationError(str(exc)) from exc
-            method: Literal["json_schema", "function_calling"] = (
-                "json_schema" if settings.llm_provider == "openai" else "function_calling"
+        if investigator is None:
+            investigator = (
+                SingleAgentInvestigator(settings, repository, store, router)
+                if settings.investigator == "single_agent"
+                else MultiAgentInvestigator(settings, repository, store, router)
             )
-            llm_critic = LiveLlmCritic(model, method)
+        self._investigator = investigator
+        if llm_critic is None:
+            llm_critic = build_llm_critic(settings)
         self._llm_critic = llm_critic
         self._store = DecisionStore(settings.checkpoint_db_path)
         self._init_lock = asyncio.Lock()
@@ -480,6 +492,7 @@ class DecisionService:
             )
 
     async def close(self) -> None:
+        self._tracing.flush()
         if self._checkpointer_context is not None:
             await self._checkpointer_context.__aexit__(None, None, None)
             self._checkpointer_context = None
@@ -562,6 +575,30 @@ class DecisionService:
         result, needs_run = await self.accept(transaction, route)
         return await self.execute(result, transaction) if needs_run else result
 
+    async def recover_stuck(self) -> list[DecisionResult]:
+        """Resume runs left INVESTIGATING / RESUMING by a crashed process (single worker only)."""
+        await self.initialize()
+        recovered: list[DecisionResult] = []
+        for stuck in await self._store.list_stuck():
+            snapshot = await self._graph.aget_state(self._config(stuck.thread_id))
+            if not snapshot.values:
+                failed = stuck.model_copy(
+                    update={
+                        "status": DecisionStatus.FAILED,
+                        "error": "进程中断且没有 checkpoint，需要重新提交交易",
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+                await self._store.save(failed)
+                recovered.append(failed)
+                continue
+            if stuck.status == DecisionStatus.INVESTIGATING and not await self._store.claim(
+                stuck.transaction_id, DecisionStatus.INVESTIGATING
+            ):
+                continue
+            recovered.append(await self._run(stuck, None))
+        return recovered
+
     async def submit_otp(self, transaction_id: str, answer: OtpInput) -> DecisionResult:
         return await self._resume(transaction_id, DecisionStatus.PENDING_OTP, answer.model_dump())
 
@@ -582,8 +619,11 @@ class DecisionService:
 
     async def _run(self, result: DecisionResult, graph_input: Any) -> DecisionResult:
         config = self._config(result.thread_id)
+        trace = self._tracing.config(
+            session_id=result.transaction_id, tags=["decision"], user_id=result.user_id
+        )
         try:
-            await self._graph.ainvoke(graph_input, config)
+            await self._graph.ainvoke(graph_input, {**config, **trace})
             snapshot = await self._graph.aget_state(config)
         except ConfigurationError:
             raise

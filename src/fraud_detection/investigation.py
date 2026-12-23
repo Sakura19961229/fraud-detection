@@ -32,7 +32,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from fraud_detection.agent import ConfigurationError
 from fraud_detection.config import Settings
@@ -107,6 +107,7 @@ class ExpertReport(StrictModel):
     summary: str = ""
     findings: list[Finding] = Field(default_factory=list)
     rejected_findings: list[Finding] = Field(default_factory=list)
+    malformed_findings: int = 0
     evidence: list[EvidenceRecord] = Field(default_factory=list)
     llm_calls: int = 0
     tool_calls: int = 0
@@ -176,32 +177,101 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+# Need-to-know views. Without them every expert saw the full profile and history and restated
+# the same facts (e.g. "unknown device") from its own angle, so fusion counted one fact up to
+# three times (D5 evaluation). ``None`` means the full record.
+PROFILE_FIELDS: dict[ExpertDomain, tuple[str, ...]] = {
+    ExpertDomain.BEHAVIOR: (
+        "user_id",
+        "average_amount",
+        "amount_p95",
+        "usual_categories",
+        "txn_count",
+        "account_age_days",
+        "as_of",
+    ),
+    ExpertDomain.GEO: ("user_id", "usual_countries", "account_age_days", "as_of"),
+}
+HISTORY_FIELDS: dict[ExpertDomain, tuple[str, ...]] = {
+    ExpertDomain.BEHAVIOR: (
+        "transaction_id",
+        "amount",
+        "currency",
+        "merchant_category",
+        "occurred_at",
+    ),
+    ExpertDomain.GEO: ("transaction_id", "country", "occurred_at"),
+}
+TRANSACTION_FIELDS: dict[ExpertDomain, tuple[str, ...]] = {
+    ExpertDomain.BEHAVIOR: ("amount", "currency", "merchant_category", "occurred_at"),
+    ExpertDomain.GEO: ("country", "occurred_at"),
+    ExpertDomain.DEVICE: ("device_id", "occurred_at"),
+    ExpertDomain.MERCHANT: ("merchant_id", "merchant_category", "amount", "occurred_at"),
+}
+
+
+def _project(data: Any, fields: tuple[str, ...] | None) -> Any:
+    if fields is None or data is None:
+        return data
+    if isinstance(data, list):
+        return [_project(item, fields) for item in data]
+    return {key: value for key, value in data.items() if key in fields}
+
+
+def transaction_view(domain: ExpertDomain | None, transaction: Transaction) -> dict[str, Any]:
+    data = transaction.model_dump(mode="json")
+    if domain is None:
+        return data
+    keep = ("transaction_id", "user_id", *TRANSACTION_FIELDS[domain])
+    return {key: value for key, value in data.items() if key in keep}
+
+
 def build_expert_tools(
     domain: ExpertDomain,
     transaction: Transaction,
     repository: FraudRepository,
     store: SqliteFeatureStore,
     ledger: EvidenceLedger,
+    *,
+    scoped: bool = True,
 ) -> list[BaseTool]:
+    """Tools of one domain; ``scoped`` restricts profile / history to that domain's fields."""
     at = transaction.occurred_at
     user_id = transaction.user_id
 
-    def bind(name: str, description: str, fetch: Callable[[], Any]) -> BaseTool:
+    def bind(
+        name: str,
+        description: str,
+        fetch: Callable[[], Any],
+        fields: tuple[str, ...] | None = None,
+    ) -> BaseTool:
         def run() -> dict[str, Any]:
-            data = _jsonable(fetch())
+            data = _project(_jsonable(fetch()), fields if scoped else None)
             return {"evidence_ref": ledger.record(name, data), "data": data}
 
         return StructuredTool.from_function(func=run, name=name, description=description)
 
+    profile_descriptions = {
+        ExpertDomain.BEHAVIOR: "查询用户消费画像：平均金额、95 分位金额、常用商户类别。",
+        ExpertDomain.GEO: "查询用户常用国家。",
+    }
+    history_descriptions = {
+        ExpertDomain.BEHAVIOR: "查询该交易之前最近 10 笔历史交易的金额、类别和时间。",
+        ExpertDomain.GEO: "查询该交易之前最近 10 笔历史交易的国家和时间。",
+    }
     profile = bind(
         "get_user_profile",
-        "查询用户画像：平均金额、95 分位金额、常用国家与设备、常用商户类别。",
+        profile_descriptions.get(domain, "")
+        if scoped
+        else "查询用户画像：平均金额、95 分位金额、常用国家与设备、常用商户类别。",
         lambda: repository.get_user_profile(user_id),
+        PROFILE_FIELDS.get(domain),
     )
     history = bind(
         "get_recent_transactions",
-        "查询该交易之前最近 10 笔历史交易。",
+        history_descriptions.get(domain, "") if scoped else "查询该交易之前最近 10 笔历史交易。",
         lambda: repository.get_recent_transactions(user_id, 10, at),
+        HISTORY_FIELDS.get(domain),
     )
     catalog: dict[ExpertDomain, list[BaseTool]] = {
         ExpertDomain.BEHAVIOR: [
@@ -281,6 +351,8 @@ class ExpertTask:
     feedback: str | None
     tools: list[BaseTool]
     max_tool_calls: int
+    label: str | None = None
+    transaction_view: dict[str, Any] | None = None
 
 
 @dataclass
@@ -288,6 +360,29 @@ class ExpertOutcome:
     draft: SubmitFindings
     llm_calls: int
     tool_calls: int
+    malformed_findings: int = 0
+
+
+def parse_submission(args: dict[str, Any]) -> tuple[SubmitFindings, int]:
+    """Validate findings one by one so a single malformed item does not void the whole report.
+
+    In the D5 evaluation the model sometimes put a severity ("INFO") into ``direction``; strict
+    parsing discarded every finding of that expert and degraded the investigation.
+    """
+    try:
+        return SubmitFindings.model_validate(args), 0
+    except ValidationError:
+        pass
+    findings: list[Finding] = []
+    malformed = 0
+    raw = args.get("findings")
+    for item in raw if isinstance(raw, list) else []:
+        try:
+            findings.append(Finding.model_validate(item))
+        except ValidationError:
+            malformed += 1
+    summary = str(args.get("summary") or "").strip() or "（专家未给出小结）"
+    return SubmitFindings(summary=summary, findings=findings[:6]), malformed
 
 
 class Expert(Protocol):
@@ -453,7 +548,7 @@ class MockExpert:
         for item in ordered[: task.max_tool_calls]:
             results[item.name] = await item.ainvoke({})
         findings = mock_findings(task.domain, task.transaction, results)
-        summary = f"{DOMAIN_LABELS[task.domain]}：{len(findings)} 条发现。"
+        summary = f"{task.label or DOMAIN_LABELS[task.domain]}：{len(findings)} 条发现。"
         return ExpertOutcome(SubmitFindings(summary=summary, findings=findings), 0, len(results))
 
 
@@ -465,6 +560,7 @@ EXPERT_SYSTEM_PROMPT = """你是信用卡风控团队中负责「{label}」的�
 - 每条发现必须在 evidence_refs 中引用真实存在的 evidence_ref，没有证据支撑的话不要写。
 - 区分 RISK（风险证据）、MITIGATING（反向证据，说明可能正常）和 MISSING（数据缺失）。
   反向证据同样重要。
+- 只对「{label}」领域下结论，不要评论其他领域（其他专家会负责）。
 - 不要给出风险分、不要决定放行或拦截，只陈述事实性发现。
 - 不要为没有调用的工具写 MISSING 发现；MISSING 只用于工具已返回但数据为空的情况。
 - 取证结束后调用 SubmitFindings 提交结论。不要输出隐藏推理过程。"""
@@ -483,7 +579,7 @@ class LiveExpert:
 
     def _user_message(self, task: ExpertTask) -> str:
         payload = {
-            "transaction": task.transaction.model_dump(mode="json"),
+            "transaction": task.transaction_view or task.transaction.model_dump(mode="json"),
             "router_factors": [
                 {"evidence_ref": f"route:{f.factor_id}", "description": f.description}
                 for f in task.seed_factors
@@ -497,7 +593,7 @@ class LiveExpert:
     async def run(self, task: ExpertTask) -> ExpertOutcome:
         tools = {item.name: item for item in task.tools}
         system = EXPERT_SYSTEM_PROMPT.format(
-            label=DOMAIN_LABELS[task.domain], max_tool_calls=task.max_tool_calls
+            label=task.label or DOMAIN_LABELS[task.domain], max_tool_calls=task.max_tool_calls
         )
         messages: list[BaseMessage] = [
             SystemMessage(system),
@@ -520,8 +616,8 @@ class LiveExpert:
                 continue
             submit = next((c for c in reply.tool_calls if c["name"] == "SubmitFindings"), None)
             if submit is not None:
-                draft = SubmitFindings.model_validate(submit["args"])
-                return ExpertOutcome(draft, llm_calls, tool_calls)
+                draft, malformed = parse_submission(submit["args"])
+                return ExpertOutcome(draft, llm_calls, tool_calls, malformed)
             for call in reply.tool_calls:
                 selected = tools.get(call["name"])
                 if selected is None:
@@ -685,6 +781,7 @@ def build_investigation_graph(
             seed_factors=seeds,
             feedback=task_state["feedback"],
             tools=build_expert_tools(domain, transaction, repository, store, ledger),
+            transaction_view=transaction_view(domain, transaction),
             max_tool_calls=limits.max_tool_calls,
         )
         started = perf_counter()
@@ -718,6 +815,7 @@ def build_investigation_graph(
                 summary=outcome.draft.summary,
                 findings=valid,
                 rejected_findings=rejected,
+                malformed_findings=outcome.malformed_findings,
                 llm_calls=outcome.llm_calls,
                 tool_calls=outcome.tool_calls,
             )
@@ -816,6 +914,7 @@ class MultiAgentInvestigator:
         transaction: Transaction,
         route: RouteDecision | None = None,
         on_progress: ProgressCallback | None = None,
+        run_config: dict[str, Any] | None = None,
     ) -> InvestigationReport:
         started_at = datetime.now(UTC)
         started = perf_counter()
@@ -831,7 +930,9 @@ class MultiAgentInvestigator:
         }
         state: dict[str, Any] = dict(initial)
         with get_usage_metadata_callback() as usage:
-            async for update in self._graph.astream(initial, stream_mode="updates"):
+            async for update in self._graph.astream(
+                initial, config=run_config or {}, stream_mode="updates"
+            ):
                 for node, delta in update.items():
                     if not delta:
                         continue
@@ -878,9 +979,166 @@ class MultiAgentInvestigator:
             degraded=bool(degraded_reasons),
             degraded_reasons=degraded_reasons,
             valid_findings=sum(len(r.findings) for r in latest.values()),
-            rejected_findings=sum(len(r.rejected_findings) for r in all_reports),
+            rejected_findings=sum(
+                len(r.rejected_findings) + r.malformed_findings for r in all_reports
+            ),
             llm_calls=sum(r.llm_calls for r in all_reports) + (1 if self.mode == "live" else 0),
             tool_calls=sum(r.tool_calls for r in all_reports),
+            token_usage=tokens,
+            mode=self.mode,
+            model=self.model_name,
+            started_at=started_at,
+            duration_ms=round((perf_counter() - started) * 1000),
+        )
+
+
+class SingleAgentInvestigator:
+    """Baseline for evaluation: one generalist agent with every drill-down tool.
+
+    It uses the same tools, evidence ledger, citation check and total tool budget as the
+    multi-agent investigator (``max_tool_calls × 4``), so a comparison isolates the effect of
+    decomposition into planned, parallel domain experts. Findings are attributed to a domain
+    by the first evidence they cite, so fusion treats both variants identically.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        repository: FraudRepository,
+        store: SqliteFeatureStore,
+        router: Router,
+        *,
+        expert: Expert | None = None,
+    ) -> None:
+        self._settings = settings
+        self._repository = repository
+        self._store = store
+        self._router = router
+        self.mode = settings.agent_mode
+        if expert is None:
+            if settings.agent_mode == "live":
+                try:
+                    expert = LiveExpert(build_chat_model(settings))
+                except LlmConfigurationError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+            else:
+                expert = MockExpert()
+        self._expert = expert
+        self.model_name = (
+            settings.live_model_name if settings.agent_mode == "live" else "deterministic-mock-v3"
+        )
+
+    async def investigate(
+        self, transaction: Transaction, route: RouteDecision | None = None
+    ) -> InvestigationReport:
+        started_at = datetime.now(UTC)
+        started = perf_counter()
+        decision: RouteDecision = (
+            route if route is not None else await asyncio.to_thread(self._router.route, transaction)
+        )
+        ledgers = {domain: EvidenceLedger(domain, []) for domain in ExpertDomain}
+        tools: dict[str, BaseTool] = {}
+        for domain in ExpertDomain:
+            for item in build_expert_tools(
+                domain, transaction, self._repository, self._store, ledgers[domain], scoped=False
+            ):
+                tools.setdefault(item.name, item)
+        seeds = list(decision.factors)
+        task = ExpertTask(
+            domain=ExpertDomain.BEHAVIOR,
+            transaction=transaction,
+            seed_factors=seeds,
+            feedback=None,
+            tools=list(tools.values()),
+            max_tool_calls=self._settings.expert_max_tool_calls * len(ExpertDomain),
+            label="全部领域（单 Agent 基线）",
+        )
+        degraded: list[str] = []
+        valid: list[Finding] = []
+        rejected: list[Finding] = []
+        llm_calls = tool_calls = malformed = 0
+        summary = ""
+        with get_usage_metadata_callback() as usage:
+            try:
+                outcome = await asyncio.wait_for(
+                    self._expert.run(task), timeout=self._settings.investigation_timeout_seconds
+                )
+            except Exception as exc:  # noqa: BLE001 - runtime failures degrade
+                degraded.append(f"single_agent:{type(exc).__name__}")
+            else:
+                known = {f"route:{factor.factor_id}" for factor in seeds}
+                for ledger in ledgers.values():
+                    known |= ledger.refs
+                for finding in outcome.draft.findings:
+                    refs = set(finding.evidence_refs)
+                    (valid if refs and refs <= known else rejected).append(finding)
+                malformed = outcome.malformed_findings
+                llm_calls, tool_calls, summary = (
+                    outcome.llm_calls,
+                    outcome.tool_calls,
+                    outcome.draft.summary,
+                )
+
+        def domain_of(finding: Finding) -> ExpertDomain:
+            for ref in finding.evidence_refs:
+                prefix = ref.split("#", 1)[0]
+                if prefix in ExpertDomain._value2member_map_:
+                    return ExpertDomain(prefix)
+                if ref.startswith("route:"):
+                    factor = next((f for f in seeds if f"route:{f.factor_id}" == ref), None)
+                    if factor is not None and factor.category in FACTOR_DOMAINS:
+                        return FACTOR_DOMAINS[factor.category]
+            return ExpertDomain.BEHAVIOR
+
+        reports = [
+            ExpertReport(
+                domain=domain,
+                round=1,
+                status="FAILED" if degraded else "OK",
+                summary=summary,
+                findings=[f for f in valid if domain_of(f) == domain],
+                rejected_findings=[f for f in rejected if domain_of(f) == domain],
+                evidence=[
+                    *ledgers[domain].records,
+                    *[
+                        EvidenceRecord(
+                            ref=f"route:{f.factor_id}",
+                            tool="router",
+                            output=f.model_dump(mode="json"),
+                        )
+                        for f in seed_factors_for(domain, decision)
+                    ],
+                ],
+                llm_calls=llm_calls if domain == ExpertDomain.BEHAVIOR else 0,
+                tool_calls=tool_calls if domain == ExpertDomain.BEHAVIOR else 0,
+            )
+            for domain in ExpertDomain
+        ]
+        required = list(dict.fromkeys(FACTOR_DOMAINS[f.category] for f in seeds))
+        covered = [d for d in required if any(r.domain == d and r.findings for r in reports)]
+        tokens = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        for metadata in usage.usage_metadata.values():
+            tokens["input_tokens"] += metadata["input_tokens"]
+            tokens["output_tokens"] += metadata["output_tokens"]
+            tokens["total_tokens"] += metadata["total_tokens"]
+        return InvestigationReport(
+            transaction_id=transaction.transaction_id,
+            route=decision,
+            plan=InvestigationPlan(
+                domains=list(ExpertDomain), rationale="单 Agent 基线：一次调查所有领域"
+            ),
+            rounds=1,
+            reports=reports,
+            required_domains=required,
+            covered_domains=covered,
+            coverage=round(len(covered) / len(required), 3) if required else 1.0,
+            converged_reason="coverage_met" if len(covered) == len(required) else "max_rounds",
+            degraded=bool(degraded),
+            degraded_reasons=degraded,
+            valid_findings=len(valid),
+            rejected_findings=len(rejected) + malformed,
+            llm_calls=llm_calls,
+            tool_calls=tool_calls,
             token_usage=tokens,
             mode=self.mode,
             model=self.model_name,

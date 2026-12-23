@@ -290,3 +290,48 @@ def test_live_mode_without_key_fails_loudly(
     )
     with pytest.raises(ConfigurationError, match="deepseek_api_key"):
         MultiAgentInvestigator(live, repository, store, router)
+
+
+def test_scoped_views_hide_other_domains(
+    components: tuple[SqliteFraudRepository, SqliteFeatureStore, Router],
+) -> None:
+    from fraud_detection.investigation import transaction_view
+
+    repository, store, _ = components
+    transaction = scenario_transaction(repository)
+
+    def run(domain: ExpertDomain, name: str, scoped: bool = True) -> Any:
+        ledger = EvidenceLedger(domain, [])
+        tools = build_expert_tools(domain, transaction, repository, store, ledger, scoped=scoped)
+        return next(item for item in tools if item.name == name).invoke({})["data"]
+
+    geo_profile = run(ExpertDomain.GEO, "get_user_profile")
+    assert set(geo_profile) <= {"user_id", "usual_countries", "account_age_days", "as_of"}
+    behavior_history = run(ExpertDomain.BEHAVIOR, "get_recent_transactions")
+    assert behavior_history and all(
+        "device_id" not in item and "country" not in item for item in behavior_history
+    )
+    assert "usual_device_ids" in run(ExpertDomain.GEO, "get_user_profile", scoped=False)
+    assert set(transaction_view(ExpertDomain.DEVICE, transaction)) == {
+        "transaction_id",
+        "user_id",
+        "device_id",
+        "occurred_at",
+    }
+    assert transaction_view(None, transaction) == transaction.model_dump(mode="json")
+
+
+def test_malformed_finding_does_not_void_the_submission() -> None:
+    from fraud_detection.investigation import parse_submission
+
+    args = {
+        "summary": "小结",
+        "findings": [
+            {"claim": "ok", "direction": "RISK", "severity": "LOW", "evidence_refs": ["device#1"]},
+            {"claim": "bad", "direction": "INFO", "severity": "INFO", "evidence_refs": []},
+        ],
+    }
+    draft, malformed = parse_submission(args)
+    assert [item.claim for item in draft.findings] == ["ok"]
+    assert malformed == 1
+    assert parse_submission({"findings": "nonsense"})[0].findings == []

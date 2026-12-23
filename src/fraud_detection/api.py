@@ -7,7 +7,7 @@ import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import NoReturn
+from typing import Any, NoReturn
 from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Query, Response
@@ -87,7 +87,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     service = InvestigationService(active_settings, repository)
     phase2_service = Phase2Service(active_settings, repository)
     gateway, decision_service, v3_error = _build_v3(active_settings)
-    background: set[asyncio.Task[DecisionResult]] = set()
+    background: set[asyncio.Task[Any]] = set()
 
     async def run_decision(transaction: Transaction, accepted: DecisionResult) -> DecisionResult:
         assert decision_service is not None
@@ -104,6 +104,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if decision_service is not None:
+            # Runs interrupted by a previous crash continue from their checkpoints.
+            recovery = asyncio.create_task(decision_service.recover_stuck())
+            background.add(recovery)
+            recovery.add_done_callback(background.discard)
         try:
             yield
         finally:

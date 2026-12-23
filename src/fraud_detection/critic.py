@@ -21,9 +21,11 @@ from typing import Any, Literal, Protocol
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
 
+from fraud_detection.agent import ConfigurationError
 from fraud_detection.config import Settings
 from fraud_detection.fusion import FusionResult, fuse, recommend
 from fraud_detection.investigation import ExpertDomain, InvestigationReport, latest_reports
+from fraud_detection.llm import LlmConfigurationError, build_chat_model
 from fraud_detection.models import RiskDirection, Severity
 from fraud_detection.router import RouteDecision
 
@@ -166,6 +168,20 @@ class LiveLlmCritic:
             ]
         )
         return LlmCriticOutput.model_validate(response)
+
+
+def build_llm_critic(settings: Settings) -> LlmCritic | None:
+    """LLM critic for live mode (unless disabled); configuration errors fail loudly."""
+    if settings.agent_mode != "live" or not settings.critic_llm_enabled:
+        return None
+    try:
+        model = build_chat_model(settings)
+    except LlmConfigurationError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    method: Literal["json_schema", "function_calling"] = (
+        "json_schema" if settings.llm_provider == "openai" else "function_calling"
+    )
+    return LiveLlmCritic(model, method)
 
 
 def critic_payload(report: InvestigationReport, transaction: dict[str, Any]) -> dict[str, Any]:

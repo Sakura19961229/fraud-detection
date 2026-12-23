@@ -46,7 +46,7 @@
 | D2 | 确定性下钻工具（不可能旅行、交易频率、设备共用/关联账户、商户近期拒付、试卡模式）；基于 history 重新校准规则；路由层；网关幂等 | 已完成 |
 | D3 | 4 个子 Agent + 有界 Orchestrator（LangGraph 子图 + `Send` 并行）、引用校验、超时降级 | 已完成 |
 | D4 | 评分融合、Critic、OTP/转人工 interrupt、feedback 写入（最小闭环） | 已完成 |
-| D5 | 评估：replay 分层抽样，对比纯规则 / 单 Agent / 多 Agent+Critic 的召回、误报、复核率、引用准确率、延迟、成本；接入 Langfuse | 未开始 |
+| D5 | 评估：replay 分层抽样，对比纯规则 / 单 Agent / 多 Agent+Critic 的召回、误报、复核率、引用准确率、延迟、成本；接入 Langfuse | 已完成 |
 | D6 | Streamlit 审核工作台（调查时间线 + 人工审批）、Docker Compose | 未开始 |
 | D7 | README（架构图、评估表、Demo GIF）、简历要点与面试问答 | 未开始 |
 
@@ -75,6 +75,7 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - D2 快速路由：5 个按时间点计算的下钻特征与对应 LangChain 工具、15 因子数据校准评分卡、3 条硬规则、带调查预算的阈值选择、`route` / `eval route` / `data calibrate` 命令、`POST /v3/transactions` 网关（API Key、规范化、幂等）。
 - D3 多 Agent 调查：LLM 主管规划 + 4 个领域专家并行（`Send`），工具绑定交易时间点，`evidence_ref` 引用校验，每专家 ≤3 次工具调用，≤2 轮覆盖率收敛，专家失败/超时降级重试，`investigate-v3` 命令。
 - D4 决策闭环：确定性评分融合（只计新证据）、四档决策、规则 + LLM 双层 Critic 与实质性检验、OTP / 人工复核 interrupt + checkpoint、决策记录 / 反馈 / outbox 同事务写入、标签回填与按来源统计、`decide` / `resume` / `reviews` / `feedback` 命令与 `/v3` 决策 API。
+- D5 评估：四方案成对评估框架（分层抽样、共同随机数模拟 OTP / 人工、按真实欺诈率加权的期望成本、Wilson 区间、可续跑、离线重算融合）、单 Agent 基线、fusion-v2 / v3、专家信息隔离、逐条解析、阈值扫描、Langfuse 追踪（含脱敏）、启动时恢复中断任务、`investigator` 可配置；结论见 `docs/evaluation.md`。
 
 ## 当前技术决策与限制
 
@@ -87,10 +88,12 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 
 ## 下一步工作
 
-1. D5 评估：在 replay 灰区分层抽样，对比纯规则 / 单 Agent / 多 Agent / 多 Agent + Critic 的拒绝精度、漏放、OTP 与人工复核比例、引用问题率、延迟和 token 成本；OTP 结果按"正常用户通过、盗刷者失败"模拟。
-2. D5：用评估结果校准融合权重与四档阈值（目前是 `fusion-v1` 固定参数，未经数据校准）；接入 Langfuse 追踪。
-3. LLM Critic 仍有噪声（会对换算、口径类表述提出质疑），需在评估中量化质疑率和实质性质疑率。
-4. 进程重启时停在 `INVESTIGATING` / `RESUMING` 的记录不会自动续跑，需要补一个启动时的恢复扫描。
+1. 需要用户决定：决策工作流默认使用 `single_agent`（评估中显著更省）还是保留 `multi_agent`（原定架构、证据更细）。
+2. Critic 误报过多（98.5% 的交易被提出问题），只复核会影响分数的发现，或收紧规则核对。
+3. 阈值扫描是样本内结果，需要在新样本上验证后再采用；同配置多次运行以量化 LLM 波动。
+4. Langfuse 只用内存导出器验证过 trace 生成与脱敏，尚未连接真实 Langfuse 服务（需要 key 或启动 Docker 自托管）。
+5. D6：审核工作台 UI 与 Docker Compose；D7：README、架构图、Demo 与面试材料。
+6. 偶发失败：`test_phase2.py::test_medium_interrupt_query_list_and_approve` 在约 300 次运行中出现 2 次（创建后立刻查询返回 404），未能定位，断言已附带响应体以便下次诊断。
 
 ## 迭代记录
 
@@ -189,3 +192,15 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - DeepSeek 实测中发现并修复：LLM 复核员误报多（未把交易本身作为已知事实、把认为成立的结论也列出来），导致 4 笔全部转人工；专家复述路由因子时引用工具证据造成重复计分，把两个误报陷阱从 29 / 33 分推到 41 / 51 分；规则核对中时间戳数字提取不一致。修复后两个误报陷阱被正确放行，账户被盗场景 79 分转人工复核。
 - 真实服务 + curl 验证：网关立即返回待调查 → 后台调查约 12 秒 → 融合 71-16=55 → 待 OTP → 提交 OTP 失败 → 拒绝；重复提交返回 409；反馈与 outbox 事件已写入。
 - 新增 16 项离线测试（融合计分、档位映射、规则核对分类、LLM 复核员不能凭空引用、实质性检验、自动放行写入反馈与 outbox、OTP 跨实例恢复与重复提交、人工复核与幂等、FAILED 续跑、标签回填统计、API 后台调查全链路）与 1 项 DeepSeek 真实调用测试；84 项离线测试、ruff、mypy 通过，连续 15 次重跑无失败。
+
+### 2026-12-21 — D5 评估与 Langfuse 追踪
+
+- 新增 `evaluation.py` 与 `eval agents` / `eval report` 命令：从 replay 灰区分层抽样（欺诈 / 正常各半，正常中约 1/3 为误报陷阱），同一批交易跑纯规则、单 Agent、多 Agent、多 Agent + Critic；OTP 与人工复核用共同随机数模拟；按真实交易金额计算期望成本，并按灰区真实欺诈率（约 3.4%）重新加权；Wilson 置信区间；逐笔 JSONL 可续跑；保存完整报告，可离线按不同融合版本重算；样本内阈值扫描。
+- 新增 `SingleAgentInvestigator`：与多 Agent 使用相同的工具、证据账本、引用校验和总工具预算，用于隔离"拆分为专家"这一变量。
+- 共 4 轮 DeepSeek 真实评估（120 + 3 × 200 笔，0 失败），由评估驱动做了三次修正：fusion-v2（反向证据只能抵消本领域风险，修复一笔 $1,075 的盗刷被放行）；专家按领域隔离信息 + fusion-v3（每个领域一票，修复同一事实被多位专家重复计分）；逐条解析专家提交（降级率从 6.5% 降到 0）。
+- 最终结果（d5-final，200 笔）：单 Agent 拦截率 96%、误拒率 3%、每笔 $1.61，比纯规则（$2.73）显著节省 $1.12，95% CI [−2.42, −0.06]；多 Agent 每笔 $3.43，比单 Agent 显著多 $1.82，CI [+0.70, +3.17]；Critic 对成本没有显著影响，但人工复核率从 12% 增加到 22%。如实记录：同配置两次运行之间，多 Agent 的误拒率在 6% 和 10% 之间波动，与单项改动的效果大小相当。
+- 新增 `tracing.py`：Langfuse 5.x，key 从 `config.json` 读取；在最外层挂 `CallbackHandler`，每笔交易一条 trace（`session_id` = 交易 ID）；上报内容经过与日志相同的脱敏；用 OpenTelemetry 内存导出器离线验证了 span 生成与卡号脱敏。
+- 新增 `DecisionService.recover_stuck` 并在 API 启动时调用：停在 `INVESTIGATING` / `RESUMING` 的记录从 checkpoint 续跑，没有 checkpoint 的标为 FAILED。
+- 新增 `investigator` 配置（`multi_agent` / `single_agent`）；新增 `build_llm_critic`，供决策服务与评估共用。
+- 新增 `docs/evaluation.md`（方法、结果、迭代过程、结论与局限）。
+- 新增 14 项离线测试（成本模拟、Wilson 区间、加权汇总、阈值扫描、分层抽样与续跑、单 Agent 归因、Langfuse 关闭与脱敏、恢复中断任务、信息隔离视图、离线重算、逐条解析、调查器切换）；98 项离线测试、ruff、mypy 通过。

@@ -185,7 +185,7 @@ investigate → fuse → critique → decide ─┬─ ALLOW / DECLINE ───
                                         └─ HUMAN_REVIEW → human_review（interrupt）┘
 ```
 
-- **评分融合**（`fusion.py`，确定性公式）：专家每条新证据按严重度计分（HIGH 15 / MEDIUM 8 / LOW 4 / INFO 2），单个领域风险封顶 25、反向证据封顶 15，总调整幅度 ±30，加到路由分上。引用了路由因子的发现视为复述，不重复计分；调查降级时保留路由分并转人工。
+- **评分融合**（`fusion.py`，确定性公式 `fusion-v3`）：只计专家的新证据，引用路由因子的发现视为复述；每个领域只取最强的一条风险证据和最强的一条反向证据（HIGH 15 / MEDIUM 8 / LOW 4 / INFO 2）；反向证据只能抵消本领域的风险（含路由在该领域计的分）；总调整幅度 ±30，加到路由分上；调查降级时保留路由分并转人工。v1、v2 的问题与修正过程见 [评估报告](docs/evaluation.md)。
 - **四档决策**：融合分 < 40 放行；40–69 要求 OTP 验证；≥ 85 且证据覆盖率 ≥ 75% 拒绝；其余高分转人工。阈值都在 `config.json` 中配置。
 - **Critic**（`critic.py`）：规则逐条核对结论中的数字是否出现在所引用的证据里（区分"引用错位"和"无依据"）；live 模式再由独立的 LLM 复核员给问题归类（无依据 / 矛盾 / 夸大）。Critic 不打分，只能把决策升级为人工复核；只有当去掉被质疑的发现后决策档位会改变时，质疑才算实质性问题。复核失败时按质疑处理。
 - **中断与恢复**：OTP 和人工复核使用 LangGraph `interrupt`，checkpoint 存在 SQLite（`thread_id = v3:<transaction_id>`）。重启进程后仍可恢复；状态通过原子 claim 防止重复提交；FAILED 的运行从断点续跑。
@@ -200,6 +200,43 @@ uv run fraud-detection feedback backfill && uv run fraud-detection feedback stat
 ```
 
 API：`POST /v3/transactions` 对灰区交易同步登记决策记录，然后在后台运行调查；客户端轮询 `GET /v3/investigations/{transaction_id}`，再通过 `POST .../otp`（`{"passed": true}`）或 `POST .../review`（`{"action": "APPROVE", "reviewer_id": "...", "reason": "..."}`）推进；`GET /v3/reviews` 返回待处理队列。后台任务运行在进程内，限单个 Uvicorn worker。
+
+## 评估（D5）
+
+同一批灰区交易（路由判为 `INVESTIGATE`、欺诈与正常各半的分层抽样）分别交给四种方案。四种方案共用路由分、融合公式和档位阈值，差别只在调查方式：
+
+| 方案 | 调查方式 |
+|---|---|
+| `rules_only` | 不调用 LLM，路由分直接映射四档 |
+| `single_agent` | 一个 Agent 拿全部工具，工具预算与多 Agent 上限相同（12 次） |
+| `multi_agent` | 主管规划 + 4 个领域专家并行（D3），不经过 Critic |
+| `multi_agent_critic` | 复用 `multi_agent` 的同一份调查报告，再经过 D4 Critic，构成成对比较 |
+
+- OTP 与人工复核的结果按参数模拟：正常用户 95% 通过 OTP，欺诈者 5% 通过；复核员 95% 判对。所有方案对同一笔交易使用相同的随机数。
+- 期望成本 = 漏放欺诈（按真实交易金额）+ 误拒正常交易 + OTP + 人工复核 + LLM token，并从 50/50 的样本按灰区真实欺诈率重新加权。拦截率、误拒率按类别计算，并给出 Wilson 95% 置信区间。
+- 阈值扫描：在已有评估记录上网格搜索使期望成本最低的四档阈值，不再调用 LLM。注意这是样本内结果，正式采用前需要另取一批样本验证。
+
+```bash
+uv run fraud-detection eval agents --run-name d5-live --per-class 60 --concurrency 8   # 可中断续跑
+uv run fraud-detection eval report --run-name d5-live --false-decline 25 --review 4      # 只重算指标
+```
+
+结果保存在 `data/eval/<run-name>/`：`sample.json`、逐笔的 `records.jsonl`、`summary.json` 和 `summary.md`。
+
+最终结果（200 笔灰区交易，deepseek-flash，同一批样本）：
+
+| 方案 | 欺诈拦截率 | 正常误拒率 | 人工复核率 | 期望成本/笔 | tokens/笔 | p50 延迟 |
+|---|---|---|---|---|---|---|
+| 纯规则 | 90.0% | 3.0% | 13.1% | $2.73 | 0 | 0 |
+| 单 Agent | 96.0% | 3.0% | 9.8% | $1.61 | 7.7k | 7.2s |
+| 多 Agent | 95.0% | 10.0% | 12.2% | $3.43 | 9.7k | 7.8s |
+| 多 Agent + Critic | 94.0% | 8.0% | 22.4% | $3.46 | 14.0k | 10.6s |
+
+成对 bootstrap：单 Agent 比纯规则每笔显著节省 $1.12，多 Agent 比单 Agent 显著多花 $1.82，Critic 对成本没有显著影响。评估中发现并修正了三个问题：跨领域的反向证据抵消、多 Agent 共享上下文导致的重复计分、结构化输出的脆弱解析。完整的方法、迭代过程与局限见 [docs/evaluation.md](docs/evaluation.md)。决策工作流使用哪种调查器，由 `config.json` 中的 `investigator`（`multi_agent` / `single_agent`）决定。
+
+### Langfuse 追踪
+
+在 `config.json` 中配置 `langfuse_public_key`、`langfuse_secret_key`、`langfuse_base_url`（自托管或 Langfuse Cloud）即可开启；未配置时不追踪。每笔交易对应一条 trace（`session_id` 为交易 ID），包含图节点、专家的 LLM 调用和工具调用。上报内容会先经过与日志相同的脱敏（卡号、Key）。
 
 ## CLI 使用
 

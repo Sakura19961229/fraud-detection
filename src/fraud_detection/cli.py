@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from fraud_detection.agent import ConfigurationError, UpstreamAgentError
 from fraud_detection.config import Settings
+from fraud_detection.critic import build_llm_critic
 from fraud_detection.data_builder import DEFAULT_CUTOFF, BuildOptions, build_database
 from fraud_detection.decision import (
     DecisionConflictError,
@@ -21,8 +22,20 @@ from fraud_detection.decision import (
     OtpInput,
     ReviewInput,
 )
+from fraud_detection.evaluation import (
+    CostModel,
+    EvalRecord,
+    EvalSample,
+    Evaluator,
+    draw_sample,
+    load_records,
+    refuse,
+    render_markdown,
+    summarize,
+)
 from fraud_detection.features import SqliteFeatureStore
 from fraud_detection.feedback import backfill_labels, feedback_stats
+from fraud_detection.fusion import FusionVersion
 from fraud_detection.investigation import DOMAIN_LABELS, ExpertReport, MultiAgentInvestigator
 from fraud_detection.logging_config import setup_logging
 from fraud_detection.models import Transaction
@@ -34,6 +47,7 @@ from fraud_detection.repositories import (
 from fraud_detection.router import Router, evaluate_routing
 from fraud_detection.scorecard import calibrate, load_calibration, save_calibration
 from fraud_detection.service import InvestigationService
+from fraud_detection.tracing import Tracing
 
 app = typer.Typer(no_args_is_help=True, help="信用卡欺诈调查 PoC")
 data_app = typer.Typer(no_args_is_help=True, help="构建与查看本地 SQLite 数据集")
@@ -218,7 +232,14 @@ def investigate_v3(
         raise typer.Exit(code=1) from exc
     route = router.route(transaction)
     typer.echo(f"[路由] {route.lane} 评分 {route.score}：{route.reason}")
-    report = asyncio.run(investigator.investigate(transaction, route, on_progress=_print_progress))
+    tracing = Tracing(settings)
+    trace = tracing.config(
+        session_id=transaction.transaction_id, tags=["investigate-v3"], user_id=transaction.user_id
+    )
+    report = asyncio.run(
+        investigator.investigate(transaction, route, on_progress=_print_progress, run_config=trace)
+    )
+    tracing.flush()
     typer.echo(
         f"[结果] 覆盖率 {report.coverage:.0%}（{len(report.covered_domains)}/"
         f"{len(report.required_domains)}），{report.rounds} 轮，降级={report.degraded} "
@@ -396,6 +417,100 @@ def feedback_summary() -> None:
     """按决策来源统计：放行/拒绝 × 欺诈/正常。"""
     stats = feedback_stats(Settings().checkpoint_db_path)
     typer.echo(json.dumps(stats, ensure_ascii=False, indent=2))
+
+
+def _write_report(
+    run_dir: Path, settings: Settings, cost: CostModel, fusion: str | None = None
+) -> dict[str, Any]:
+    sample = EvalSample.model_validate_json((run_dir / "sample.json").read_text(encoding="utf-8"))
+    records = load_records(run_dir / "records.jsonl")
+    if fusion is not None:
+        versions: dict[str, FusionVersion] = {
+            "v1": "fusion-v1",
+            "v2": "fusion-v2",
+            "v3": "fusion-v3",
+        }
+        version = versions[fusion]
+        records = [refuse(record, version, settings) for record in records]
+    summary = summarize(records, sample, cost, settings)
+    (run_dir / "summary.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (run_dir / "summary.md").write_text(render_markdown(summary), encoding="utf-8")
+    return summary
+
+
+@eval_app.command("agents")
+def eval_agents(
+    run_name: Annotated[str, typer.Option(help="评估运行名，结果保存在 data/eval/<run-name>/")],
+    per_class: Annotated[int, typer.Option(help="欺诈与正常各抽多少笔灰区交易")] = 60,
+    concurrency: Annotated[int, typer.Option(help="并发评估的交易数")] = 6,
+    seed: Annotated[int, typer.Option(help="抽样种子")] = 11,
+    mode: Annotated[Literal["mock", "live"] | None, typer.Option(help="临时选择模式")] = None,
+) -> None:
+    """对比纯规则 / 单 Agent / 多 Agent / 多 Agent + Critic（可中断续跑，不重复花费）。"""
+    settings = Settings()
+    if mode is not None:
+        settings = Settings(**{**settings.model_dump(), "agent_mode": mode})
+    setup_logging(settings)
+    router, repository = _sqlite_router(settings)
+    run_dir = Path("data/eval") / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    sample_path = run_dir / "sample.json"
+    if sample_path.is_file():
+        sample = EvalSample.model_validate_json(sample_path.read_text(encoding="utf-8"))
+        typer.echo(f"复用已有样本：{len(sample.items)} 笔")
+    else:
+        typer.echo("抽样中（对 replay 做路由以找出灰区交易）…")
+        sample = draw_sample(settings.fraud_db_path, router, per_class=per_class, seed=seed)
+        sample_path.write_text(sample.model_dump_json(indent=2), encoding="utf-8")
+        typer.echo(
+            f"样本 {len(sample.items)} 笔；灰区真实欺诈率 {sample.gray_prevalence:.2%}，"
+            f"灰区占流量 {sample.gray_traffic_share:.2%}"
+        )
+    try:
+        evaluator = Evaluator(
+            settings,
+            repository,
+            SqliteFeatureStore(settings.fraud_db_path),
+            router,
+            llm_critic=build_llm_critic(settings),
+        )
+    except ConfigurationError as exc:
+        typer.echo(f"错误：{exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    def progress(record: EvalRecord, done: int, total: int) -> None:
+        tiers = " ".join(f"{name}={v.tier.value}" for name, v in record.variants.items())
+        label = "欺诈" if record.is_fraud else "正常"
+        status = f"错误 {record.error}" if record.error else tiers
+        typer.echo(f"[{done}/{total}] {record.transaction_id} {label} {status}")
+
+    asyncio.run(
+        evaluator.run(
+            sample, run_dir / "records.jsonl", concurrency=concurrency, on_record=progress
+        )
+    )
+    _write_report(run_dir, settings, CostModel())
+    typer.echo((run_dir / "summary.md").read_text(encoding="utf-8"))
+
+
+@eval_app.command("report")
+def eval_report(
+    run_name: Annotated[str, typer.Option(help="评估运行名")],
+    false_decline: Annotated[float, typer.Option(help="误拒一笔正常交易的成本")] = 25.0,
+    otp: Annotated[float, typer.Option(help="一次 OTP 的成本")] = 0.30,
+    review: Annotated[float, typer.Option(help="一次人工复核的成本")] = 4.0,
+    fusion: Annotated[
+        Literal["v1", "v2", "v3"] | None,
+        typer.Option(help="用已存的调查报告按指定融合版本离线重算（不调用 LLM）"),
+    ] = None,
+) -> None:
+    """不调用 LLM，只根据已有记录重新计算指标（可调整成本参数或融合版本）。"""
+    run_dir = Path("data/eval") / run_name
+    cost = CostModel(false_decline=false_decline, otp=otp, review=review)
+    _write_report(run_dir, Settings(), cost, fusion)
+    typer.echo((run_dir / "summary.md").read_text(encoding="utf-8"))
 
 
 @eval_app.command("route")

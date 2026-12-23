@@ -78,6 +78,8 @@ class Settings(BaseSettings):
     workflow_page_size: int = Field(default=20, ge=1, le=100)
     workflow_max_page_size: int = Field(default=100, ge=1, le=500)
     workflow_max_retries: int = Field(default=3, ge=0, le=20)
+    # Which investigator the decision workflow uses; compare both with `eval agents`.
+    investigator: Literal["multi_agent", "single_agent"] = "multi_agent"
     investigation_max_rounds: int = Field(default=2, ge=1, le=5)
     expert_max_tool_calls: int = Field(default=3, ge=1, le=10)
     expert_timeout_seconds: float = Field(default=45.0, gt=0)
@@ -87,12 +89,17 @@ class Settings(BaseSettings):
     decision_decline_at: int = Field(default=85, ge=0, le=100)
     decision_min_confidence: float = Field(default=0.75, ge=0, le=1)
     critic_llm_enabled: bool = True
+    # Langfuse tracing is enabled only when both keys are set.
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_environment: str = "development"
     # Empty list disables gateway authentication (local development only).
     gateway_api_keys: list[SecretStr] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def normalize_empty_keys(self) -> "Settings":
-        for field_name in ("openai_api_key", "deepseek_api_key"):
+        for field_name in ("openai_api_key", "deepseek_api_key", "langfuse_secret_key"):
             value = getattr(self, field_name)
             if value is not None and not value.get_secret_value().strip():
                 setattr(self, field_name, None)

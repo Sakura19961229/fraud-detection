@@ -78,7 +78,7 @@ def test_medium_interrupt_query_list_and_approve(
             json={"action": "REJECT", "reviewer_id": "reviewer-2", "reason": "重复"},
         )
 
-    assert queried.status_code == 200
+    assert queried.status_code == 200, queried.text
     assert reviews.status_code == 200
     assert reviews.json()["items"][0]["thread_id"] == thread_id
     assert resumed.status_code == 200
