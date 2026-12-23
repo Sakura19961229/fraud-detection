@@ -218,6 +218,7 @@ def test_live_deepseek_decision_workflow_smoke(tmp_path: Path) -> None:
         llm_provider="deepseek",
         log_file=tmp_path / "live-d4.log",
         checkpoint_db_path=tmp_path / "live-d4.db",
+        critic_scope="all",  # exercise the LLM critic even when no finding is decisive
     )
     db = settings.fraud_db_path
     repository = SqliteFraudRepository(db)
@@ -235,6 +236,8 @@ def test_live_deepseek_decision_workflow_smoke(tmp_path: Path) -> None:
             await service.close()
 
     result = asyncio.run(run())
+    assert result.investigation is not None
+    assert not result.investigation.degraded, result.investigation.degraded_reasons
     assert result.critic is not None and result.critic.llm_reviewed
     assert result.status in {
         DecisionStatus.COMPLETED,

@@ -219,8 +219,8 @@ def test_rule_check_classifies_numbers() -> None:
         route,
         {
             ExpertDomain.GEO: [
-                f(RISK, Severity.MEDIUM, "geo#2", claim="推算时速约534km/h，上一笔在20:10"),
-                f(RISK, Severity.MEDIUM, "geo#1", claim="推算时速约534km/h"),  # wrong ref
+                f(RISK, Severity.MEDIUM, "geo#2", claim="推算时速534km/h，上一笔在20:10"),
+                f(RISK, Severity.MEDIUM, "geo#1", claim="推算时速534km/h"),  # wrong ref
                 f(RISK, Severity.LOW, "geo#1", claim="金额270.04约为均值的3.9倍，时速999"),
             ]
         },
@@ -541,3 +541,75 @@ def test_api_runs_investigation_in_background(
         assert conflict.status_code == 409
         assert client.get("/v3/investigations/unknown").status_code == 404
         assert client.get("/v3/reviews").status_code == 200
+
+
+def test_decisive_findings_and_scoped_review() -> None:
+    from fraud_detection.critic import decisive_findings
+
+    route = make_route(50)
+    report = make_report(
+        route,
+        {
+            ExpertDomain.DEVICE: [
+                f(RISK, Severity.HIGH, "device#1"),  # strongest: the only one that counts (v3)
+                f(RISK, Severity.LOW, "device#2"),
+                f(RISK, Severity.HIGH, "route:device_new_for_user"),  # restatement
+            ],
+            ExpertDomain.GEO: [f(MITIGATING, Severity.HIGH, "geo#1")],  # nothing to offset
+        },
+    )
+    assert decisive_findings(route, report) == {(ExpertDomain.DEVICE, 0)}
+
+    critic = FakeLlmCritic(
+        LlmCriticOutput(
+            issues=[
+                LlmIssue(
+                    domain=ExpertDomain.DEVICE,
+                    finding_index=1,
+                    problem_type="overstated",
+                    problem="x",
+                )
+            ]
+        )
+    )
+    verdict = asyncio.run(review(report, {}, critic, focus={(ExpertDomain.DEVICE, 0)}))
+    assert verdict.checked_findings == 1
+    assert [item["finding_index"] for item in critic.payload["findings"]] == [0]
+    assert verdict.issues == []  # an issue outside the focus is ignored
+
+    skipped = FakeLlmCritic(RuntimeError("must not be called"))
+    assert asyncio.run(review(report, {}, skipped, focus=set())).llm_reviewed is False
+
+
+def test_rule_check_tolerates_approximations_and_escalation_policy() -> None:
+    from fraud_detection.critic import CriticIssue, issue_escalates
+
+    route = make_route(50)
+    evidence = {ExpertDomain.BEHAVIOR: {"behavior#1": {"amounts": [281.25, 324.1, 1000.5]}}}
+    report = make_report(
+        route,
+        {
+            ExpertDomain.BEHAVIOR: [
+                f(RISK, Severity.MEDIUM, "behavior#1", claim="连续出现280–325美元消费，累计约1606"),
+                f(RISK, Severity.MEDIUM, "behavior#1", claim="单笔金额达到5000"),
+            ]
+        },
+        evidence,
+    )
+    issues, _ = rule_check(report, {})
+    assert [(i.finding_index, i.kind) for i in issues] == [(1, "unsupported_number")]
+
+    def issue(kind: str, detail: str) -> CriticIssue:
+        return CriticIssue(
+            domain=ExpertDomain.DEVICE,
+            finding_index=0,
+            claim="c",
+            kind=kind,  # type: ignore[arg-type]
+            detail=detail,
+            severity=Severity.HIGH,
+        )
+
+    assert issue_escalates(issue("unsupported_number", "x"))
+    assert not issue_escalates(issue("misattributed_number", "x"))
+    assert not issue_escalates(issue("llm_unsupported", "overstated: wording"))
+    assert issue_escalates(issue("llm_unsupported", "contradicted: wrong count"))

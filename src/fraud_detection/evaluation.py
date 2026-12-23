@@ -32,7 +32,13 @@ from langchain_core.callbacks import get_usage_metadata_callback
 from pydantic import BaseModel, ConfigDict, Field
 
 from fraud_detection.config import Settings
-from fraud_detection.critic import CriticVerdict, LlmCritic, assess_materiality, review
+from fraud_detection.critic import (
+    CriticVerdict,
+    LlmCritic,
+    assess_materiality,
+    decisive_findings,
+    review,
+)
 from fraud_detection.features import SqliteFeatureStore
 from fraud_detection.fusion import FusionResult, FusionVersion, Tier, fuse, recommend
 from fraud_detection.investigation import (
@@ -48,7 +54,14 @@ from fraud_detection.router import RouteDecision, RouteLane, Router
 from fraud_detection.scorecard import sample_split
 from fraud_detection.tracing import Tracing
 
-VARIANTS = ("rules_only", "single_agent", "multi_agent", "multi_agent_critic")
+VARIANTS = (
+    "rules_only",
+    "single_agent",
+    "single_agent_critic",
+    "multi_agent",
+    "multi_agent_critic",
+)
+CRITIC_PAIRS = (("single_agent_critic", "single_agent"), ("multi_agent_critic", "multi_agent"))
 TRAP_PATTERNS = ("legit_new_device", "legit_shared_device", "legit_travel")
 
 
@@ -217,21 +230,29 @@ def refuse(record: EvalRecord, version: FusionVersion, settings: Settings) -> Ev
                 "confidence": fusion.confidence,
             }
         )
-    critic = variants.get("multi_agent_critic")
-    multi = record.variants.get("multi_agent")
-    if critic is not None and critic.critic_raw is not None and multi and multi.report:
-        report = InvestigationReport.model_validate(multi.report)
+    for critic_name, base_name in CRITIC_PAIRS:
+        critic = variants.get(critic_name)
+        base = record.variants.get(base_name)
+        if critic is None or critic.critic_raw is None or base is None or base.report is None:
+            continue
+        report = InvestigationReport.model_validate(base.report)
         fusion = fuse(report.route, report, version)
-        verdict = assess_materiality(
-            report.route, report, fusion, CriticVerdict.model_validate(critic.critic_raw), settings
-        )
+        raw = CriticVerdict.model_validate(critic.critic_raw)
+        if settings.critic_scope == "decisive":
+            # Approximates a narrower review from stored issues (the LLM saw more findings).
+            focus = decisive_findings(report.route, report)
+            raw = raw.model_copy(
+                update={"issues": [i for i in raw.issues if (i.domain, i.finding_index) in focus]}
+            )
+        verdict = assess_materiality(report.route, report, fusion, raw, settings)
         tier, _ = recommend(fusion, verdict.passed, settings)
-        variants["multi_agent_critic"] = critic.model_copy(
+        variants[critic_name] = critic.model_copy(
             update={
                 "tier": tier,
                 "final_score": fusion.final_score,
                 "confidence": fusion.confidence,
                 "critic_passed": verdict.passed,
+                "critic_issues": len(raw.issues),
                 "critic_material": verdict.material,
             }
         )
@@ -285,28 +306,41 @@ class Evaluator:
                 tier, _ = recommend(fusion, True, settings)
                 record.variants[name] = _variant(report, fusion, tier, report.duration_ms)
 
-            started = perf_counter()
-            with get_usage_metadata_callback() as usage:
-                verdict = await review(multi, item["transaction"], self._llm_critic)
-            critic_ms = round((perf_counter() - started) * 1000)
-            raw_verdict = verdict.model_dump(mode="json")
-            fusion = fuse(route, multi)
-            verdict = assess_materiality(route, multi, fusion, verdict, settings)
-            tier, _ = recommend(fusion, verdict.passed, settings)
-            critic = _variant(multi, fusion, tier, multi.duration_ms + critic_ms)
-            critic.report = None  # identical to multi_agent's report
-            critic.critic_raw = raw_verdict
-            for metadata in usage.usage_metadata.values():
-                critic.input_tokens += metadata["input_tokens"]
-                critic.output_tokens += metadata["output_tokens"]
-            critic.llm_calls += 1 if verdict.llm_reviewed else 0
-            critic.critic_passed = verdict.passed
-            critic.critic_issues = len(verdict.issues)
-            critic.critic_material = verdict.material
-            record.variants["multi_agent_critic"] = critic
+            single_critic, multi_critic = await asyncio.gather(
+                self._with_critic(single, route, item["transaction"]),
+                self._with_critic(multi, route, item["transaction"]),
+            )
+            record.variants["single_agent_critic"] = single_critic
+            record.variants["multi_agent_critic"] = multi_critic
         except Exception as exc:  # noqa: BLE001 - one bad transaction must not stop the run
             record.error = f"{type(exc).__name__}: {exc}"[:300]
         return record
+
+    async def _with_critic(
+        self, report: InvestigationReport, route: RouteDecision, transaction: dict[str, Any]
+    ) -> VariantRecord:
+        """Critic on top of an existing report; tokens and latency are added to the report's."""
+        settings = self._settings
+        focus = decisive_findings(route, report) if settings.critic_scope == "decisive" else None
+        started = perf_counter()
+        with get_usage_metadata_callback() as usage:
+            verdict = await review(report, transaction, self._llm_critic, focus)
+        critic_ms = round((perf_counter() - started) * 1000)
+        raw_verdict = verdict.model_dump(mode="json")
+        fusion = fuse(route, report)
+        verdict = assess_materiality(route, report, fusion, verdict, settings)
+        tier, _ = recommend(fusion, verdict.passed, settings)
+        critic = _variant(report, fusion, tier, report.duration_ms + critic_ms)
+        critic.report = None  # identical to the base variant's report
+        critic.critic_raw = raw_verdict
+        for metadata in usage.usage_metadata.values():
+            critic.input_tokens += metadata["input_tokens"]
+            critic.output_tokens += metadata["output_tokens"]
+        critic.llm_calls += 1 if verdict.llm_reviewed else 0
+        critic.critic_passed = verdict.passed
+        critic.critic_issues = len(verdict.issues)
+        critic.critic_material = verdict.material
+        return critic
 
     async def run(
         self,
@@ -477,10 +511,10 @@ def summarize_variant(
         "critic_issue_txn_rate": round(
             sum(v.critic_issues > 0 for v in variants) / len(variants), 4
         )
-        if variants and name == "multi_agent_critic"
+        if variants and name.endswith("_critic")
         else None,
         "critic_material_rate": round(sum(v.critic_material for v in variants) / len(variants), 4)
-        if variants and name == "multi_agent_critic"
+        if variants and name.endswith("_critic")
         else None,
         "degraded_rate": round(sum(v.degraded for v in variants) / len(variants), 4)
         if variants
@@ -541,11 +575,13 @@ def summarize(
         "variants": [
             summarize_variant(records, name, sample.gray_prevalence, cost, settings)
             for name in VARIANTS
+            if any(name in record.variants for record in records)
         ],
         "by_pattern": by_pattern,
         "threshold_sweep": [
             sweep_thresholds(records, name, sample.gray_prevalence, cost, settings)
-            for name in ("rules_only", "multi_agent_critic")
+            for name in ("rules_only", "single_agent_critic", "multi_agent_critic")
+            if any(name in record.variants for record in records)
         ],
     }
 

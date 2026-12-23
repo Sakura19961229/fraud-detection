@@ -131,13 +131,14 @@ def test_mock_evaluation_is_stratified_and_resumable(
     path = tmp_path / "records.jsonl"
     first = asyncio.run(evaluator.run(sample, path, concurrency=3))
     assert len(first) == 6
-    assert all(r.error is None and len(r.variants) == 4 for r in first)
+    assert all(r.error is None and len(r.variants) == 5 for r in first)
     assert asyncio.run(evaluator.run(sample, path, concurrency=3)) == []  # nothing left to do
     records = load_records(path)
     summary = summarize(records, sample, CostModel(), settings)
     assert [v["variant"] for v in summary["variants"]] == [
         "rules_only",
         "single_agent",
+        "single_agent_critic",
         "multi_agent",
         "multi_agent_critic",
     ]

@@ -35,8 +35,11 @@ NUMBER = re.compile(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)(?![\d])")
 LOOSE_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 # Window sizes, percentile and label delay used by the tools themselves.
 SYSTEM_CONSTANTS = [1.0, 7.0, 24.0, 30.0, 60.0, 95.0]
-# Derived quantities (ratios, percentages) and small counts are not checked literally.
+# Derived quantities (ratios, percentages), approximations and small counts are not checked
+# literally: "约 3043" (a sum) or "280–325" (rounded amounts) are not fabrications.
 DERIVED_SUFFIX = re.compile(r"^\s*(倍|%|％|x\b)")
+APPROXIMATE_PREFIX = re.compile(r"(约|大约|近|超过|逾|~|≈|～)\s*$")
+ROUNDING_TOLERANCE = 0.02
 
 
 class CriticIssue(BaseModel):
@@ -73,6 +76,8 @@ def _claimed_numbers(claim: str) -> list[tuple[str, float]]:
         literal = match.group(1)
         if DERIVED_SUFFIX.match(claim[match.end() :]):
             continue
+        if APPROXIMATE_PREFIX.search(claim[max(0, match.start() - 3) : match.start()]):
+            continue
         value = float(literal)
         if value.is_integer() and value <= 10:
             continue
@@ -83,11 +88,18 @@ def _claimed_numbers(claim: str) -> list[tuple[str, float]]:
 def _supported(literal: str, value: float, pool: list[float]) -> bool:
     decimals = len(literal.split(".")[1]) if "." in literal else 0
     tolerance = 0.5 * 10**-decimals + 1e-9
+    if value >= 20:
+        tolerance = max(tolerance, value * ROUNDING_TOLERANCE)
     return any(abs(candidate - value) <= tolerance for candidate in pool)
 
 
+FindingKey = tuple[ExpertDomain, int]
+
+
 def rule_check(
-    report: InvestigationReport, transaction: dict[str, Any]
+    report: InvestigationReport,
+    transaction: dict[str, Any],
+    focus: set[FindingKey] | None = None,
 ) -> tuple[list[CriticIssue], int]:
     issues: list[CriticIssue] = []
     checked = 0
@@ -96,6 +108,8 @@ def rule_check(
         evidence = {record.ref: record.output for record in expert.evidence}
         all_pool = base_pool + _numbers_in(list(evidence.values()))
         for index, finding in enumerate(expert.findings):
+            if focus is not None and (domain, index) not in focus:
+                continue
             checked += 1
             cited_pool = base_pool + _numbers_in(
                 [evidence.get(ref) for ref in finding.evidence_refs]
@@ -145,6 +159,7 @@ class LlmCriticOutput(BaseModel):
 
 CRITIC_PROMPT = """你是独立的风控复核员，与调查专家不是同一个人。你的唯一任务是核对证据链：
 逐条检查每个发现（claim）是否被它引用的证据（cited_evidence）支持。
+只报告会影响这条发现能否成立的事实错误；措辞、口径、精度上的小问题不要报告。
 - transaction 中的交易字段（金额、时间、国家、设备、商户类别）是已知事实，结论可以直接使用。
 - 根据证据做的简单换算（如分钟换算成小时、倍数、百分比）视为成立。
 - 只列出你确定存在问题的发现，并归类为 unsupported / contradicted / overstated。
@@ -184,13 +199,19 @@ def build_llm_critic(settings: Settings) -> LlmCritic | None:
     return LiveLlmCritic(model, method)
 
 
-def critic_payload(report: InvestigationReport, transaction: dict[str, Any]) -> dict[str, Any]:
+def critic_payload(
+    report: InvestigationReport,
+    transaction: dict[str, Any],
+    focus: set[FindingKey] | None = None,
+) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     for domain, expert in latest_reports([r.model_dump() for r in report.reports]).items():
         evidence = {record.ref: record.output for record in expert.evidence}
         for index, finding in enumerate(expert.findings):
             if finding.direction == RiskDirection.MISSING:
                 continue  # "data is missing" statements do not support any decision
+            if focus is not None and (domain, index) not in focus:
+                continue
             findings.append(
                 {
                     "domain": domain.value,
@@ -203,12 +224,35 @@ def critic_payload(report: InvestigationReport, transaction: dict[str, Any]) -> 
     return {"transaction": transaction, "findings": findings}
 
 
+def decisive_findings(route: RouteDecision, report: InvestigationReport) -> set[FindingKey]:
+    """Findings whose removal changes the fused score; only these can change a decision.
+
+    Under fusion-v3 only the strongest finding per domain and direction counts, so most
+    findings are irrelevant to the outcome. Reviewing them produced most critic noise in D5
+    (issues raised on 98.5% of transactions).
+    """
+    if report.degraded:
+        return set()
+    base = fuse(route, report).final_score
+    decisive: set[FindingKey] = set()
+    for domain, expert in latest_reports([r.model_dump() for r in report.reports]).items():
+        for index, finding in enumerate(expert.findings):
+            if finding.direction == RiskDirection.MISSING:
+                continue
+            reduced = fuse(route, without_findings(report, {(domain, index)}))
+            if reduced.final_score != base:
+                decisive.add((domain, index))
+    return decisive
+
+
 async def review(
     report: InvestigationReport,
     transaction: dict[str, Any],
     llm: LlmCritic | None = None,
+    focus: set[FindingKey] | None = None,
 ) -> CriticVerdict:
-    issues, checked = rule_check(report, transaction)
+    """Check findings (all of them, or only ``focus``); skips the LLM when nothing is in scope."""
+    issues, checked = rule_check(report, transaction, focus)
     llm_reviewed = False
     error: str | None = None
     if llm is not None and checked:
@@ -218,14 +262,16 @@ async def review(
             for index, finding in enumerate(expert.findings)
         }
         try:
-            output = await llm.review(critic_payload(report, transaction))
+            output = await llm.review(critic_payload(report, transaction, focus))
             llm_reviewed = True
         except Exception as exc:  # noqa: BLE001 - critic failure is treated as a challenge
             error = f"{type(exc).__name__}: {exc}"[:300]
         else:
             for item in output.issues:
                 finding = findings.get((item.domain, item.finding_index))
-                if finding is None:
+                if finding is None or (
+                    focus is not None and (item.domain, item.finding_index) not in focus
+                ):
                     continue  # the critic may not invent findings either
                 issues.append(
                     CriticIssue(
@@ -263,6 +309,20 @@ def without_findings(
     return report.model_copy(update={"reports": reports})
 
 
+def issue_escalates(issue: CriticIssue) -> bool:
+    """Only factual problems can escalate a decision.
+
+    Recorded but never escalating: misattributed numbers (the fact exists, the citation points
+    at the wrong tool result) and LLM "overstated" remarks, which in D5 were mostly wording
+    nitpicks.
+    """
+    if issue.kind == "misattributed_number":
+        return False
+    if issue.kind == "llm_unsupported":
+        return not issue.detail.startswith("overstated")
+    return True
+
+
 def assess_materiality(
     route: RouteDecision,
     report: InvestigationReport,
@@ -275,7 +335,11 @@ def assess_materiality(
         return verdict.model_copy(update={"material": True, "passed": False})
     if not verdict.issues or fusion.degraded:
         return verdict.model_copy(update={"material": False, "passed": True})
-    contested = {(issue.domain, issue.finding_index) for issue in verdict.issues}
+    contested = {
+        (issue.domain, issue.finding_index) for issue in verdict.issues if issue_escalates(issue)
+    }
+    if not contested:
+        return verdict.model_copy(update={"material": False, "passed": True})
     reduced = fuse(route, without_findings(report, contested))
     tier_full, _ = recommend(fusion, True, settings)
     tier_reduced, _ = recommend(reduced, True, settings)

@@ -180,14 +180,14 @@ RAG 不在本项目实现：证据以结构化数据为主，时间点工具比�
 ## 融合、复核与决策（灰区交易的完整闭环）
 
 ```text
-investigate → fuse → critique → decide ─┬─ ALLOW / DECLINE ──────────────────────┐
+investigate（默认单 Agent）→ fuse → critique → decide ─┬─ ALLOW / DECLINE ──────────────────────┐
                                         ├─ STEP_UP_OTP → otp_challenge（interrupt）┤→ finalize
                                         └─ HUMAN_REVIEW → human_review（interrupt）┘
 ```
 
 - **评分融合**（`fusion.py`，确定性公式 `fusion-v3`）：只计专家的新证据，引用路由因子的发现视为复述；每个领域只取最强的一条风险证据和最强的一条反向证据（HIGH 15 / MEDIUM 8 / LOW 4 / INFO 2）；反向证据只能抵消本领域的风险（含路由在该领域计的分）；总调整幅度 ±30，加到路由分上；调查降级时保留路由分并转人工。v1、v2 的问题与修正过程见 [评估报告](docs/evaluation.md)。
 - **四档决策**：融合分 < 40 放行；40–69 要求 OTP 验证；≥ 85 且证据覆盖率 ≥ 75% 拒绝；其余高分转人工。阈值都在 `config.json` 中配置。
-- **Critic**（`critic.py`）：规则逐条核对结论中的数字是否出现在所引用的证据里（区分"引用错位"和"无依据"）；live 模式再由独立的 LLM 复核员给问题归类（无依据 / 矛盾 / 夸大）。Critic 不打分，只能把决策升级为人工复核；只有当去掉被质疑的发现后决策档位会改变时，质疑才算实质性问题。复核失败时按质疑处理。
+- **Critic**（`critic.py`）：只复核**关键发现**（去掉后会改变融合分的发现；`critic_scope` 可改为 `all`），没有关键发现时跳过 LLM。规则逐条核对结论中的数字是否出现在所引用的证据里（容忍“约 / 近”后的近似值和 2% 的取整误差）；live 模式再由独立的 LLM 复核员给问题归类（无依据 / 矛盾 / 夸大）。只有事实性问题（无依据、矛盾）会触发升级，“夸大”和“引用错位”只记录。Critic 不打分，只能把决策升级为人工复核，而且只有当去掉被质疑的发现后档位会改变时才升级；复核失败按质疑处理。
 - **中断与恢复**：OTP 和人工复核使用 LangGraph `interrupt`，checkpoint 存在 SQLite（`thread_id = v3:<transaction_id>`）。重启进程后仍可恢复；状态通过原子 claim 防止重复提交；FAILED 的运行从断点续跑。
 - **闭环**：每笔决策完成时，在同一个 SQLite 事务里写入决策记录、`feedback` 行和 `events` outbox 事件。`feedback backfill` 用数据集真实标签模拟事后拒付确认；`feedback stats` 按决策来源（路由 / 调查 / OTP / 人工）统计放行与拒绝的对错。
 
@@ -223,16 +223,17 @@ uv run fraud-detection eval report --run-name d5-live --false-decline 25 --revie
 
 结果保存在 `data/eval/<run-name>/`：`sample.json`、逐笔的 `records.jsonl`、`summary.json` 和 `summary.md`。
 
-最终结果（200 笔灰区交易，deepseek-flash，同一批样本）：
+最终结果（200 笔灰区交易，deepseek-flash，同一批样本，`d5-critic`）：
 
 | 方案 | 欺诈拦截率 | 正常误拒率 | 人工复核率 | 期望成本/笔 | tokens/笔 | p50 延迟 |
 |---|---|---|---|---|---|---|
 | 纯规则 | 90.0% | 3.0% | 13.1% | $2.73 | 0 | 0 |
-| 单 Agent | 96.0% | 3.0% | 9.8% | $1.61 | 7.7k | 7.2s |
-| 多 Agent | 95.0% | 10.0% | 12.2% | $3.43 | 9.7k | 7.8s |
-| 多 Agent + Critic | 94.0% | 8.0% | 22.4% | $3.46 | 14.0k | 10.6s |
+| 单 Agent | 96.0% | 2.0% | 10.6% | $1.52 | 7.7k | 7.5s |
+| **单 Agent + Critic（默认）** | **96.0%** | **2.0%** | 12.0% | **$1.81** | 8.9k | 8.8s |
+| 多 Agent | 94.0% | 8.0% | 15.3% | $3.17 | 9.8k | 7.6s |
+| 多 Agent + Critic | 95.0% | 8.0% | 19.4% | $3.23 | 11.2k | 9.1s |
 
-成对 bootstrap：单 Agent 比纯规则每笔显著节省 $1.12，多 Agent 比单 Agent 显著多花 $1.82，Critic 对成本没有显著影响。评估中发现并修正了三个问题：跨领域的反向证据抵消、多 Agent 共享上下文导致的重复计分、结构化输出的脆弱解析。完整的方法、迭代过程与局限见 [docs/evaluation.md](docs/evaluation.md)。决策工作流使用哪种调查器，由 `config.json` 中的 `investigator`（`multi_agent` / `single_agent`）决定。
+两次独立运行都得到相同的显著结论（成对 bootstrap）：单 Agent 比纯规则每笔省约 $1.1~1.2；多 Agent 比单 Agent 每笔多花约 $1.6~1.8。因此决策工作流默认使用单 Agent（`config.json` 中 `investigator` 可切换）。评估过程中发现并修正了：跨领域的反向证据抵消、多 Agent 共享上下文导致的重复计分、结构化输出的脆弱解析、Critic 误报过多。完整的方法、迭代过程与局限见 [docs/evaluation.md](docs/evaluation.md)。
 
 ### Langfuse 追踪
 

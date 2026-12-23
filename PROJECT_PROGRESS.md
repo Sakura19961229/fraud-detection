@@ -88,12 +88,11 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 
 ## 下一步工作
 
-1. 需要用户决定：决策工作流默认使用 `single_agent`（评估中显著更省）还是保留 `multi_agent`（原定架构、证据更细）。
-2. Critic 误报过多（98.5% 的交易被提出问题），只复核会影响分数的发现，或收紧规则核对。
-3. 阈值扫描是样本内结果，需要在新样本上验证后再采用；同配置多次运行以量化 LLM 波动。
-4. Langfuse 只用内存导出器验证过 trace 生成与脱敏，尚未连接真实 Langfuse 服务（需要 key 或启动 Docker 自托管）。
-5. D6：审核工作台 UI 与 Docker Compose；D7：README、架构图、Demo 与面试材料。
-6. 偶发失败：`test_phase2.py::test_medium_interrupt_query_list_and_approve` 在约 300 次运行中出现 2 次（创建后立刻查询返回 404），未能定位，断言已附带响应体以便下次诊断。
+1. D6：审核工作台 UI（调查时间线、证据与 Critic 问题展示、OTP / 人工审批）与 Docker Compose（可选带 Langfuse 自托管）。
+2. D7：README、架构图、Demo GIF、简历要点与面试问答。
+3. 阈值扫描是样本内结果（默认配置可从 $1.81 降到 $1.26），需在新样本上验证后再采用。
+4. Langfuse 只用内存导出器验证过，尚未连接真实服务。
+5. 偶发失败：`test_phase2.py::test_medium_interrupt_query_list_and_approve` 约 300 次运行中出现 2 次（创建后立刻查询返回 404），断言已附带响应体以便下次诊断。
 
 ## 迭代记录
 
@@ -204,3 +203,12 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - 新增 `investigator` 配置（`multi_agent` / `single_agent`）；新增 `build_llm_critic`，供决策服务与评估共用。
 - 新增 `docs/evaluation.md`（方法、结果、迭代过程、结论与局限）。
 - 新增 14 项离线测试（成本模拟、Wilson 区间、加权汇总、阈值扫描、分层抽样与续跑、单 Agent 归因、Langfuse 关闭与脱敏、恢复中断任务、信息隔离视图、离线重算、逐条解析、调查器切换）；98 项离线测试、ruff、mypy 通过。
+
+### 2026-12-23 — 默认单 Agent 与 Critic 收紧
+
+- 按用户决定，决策工作流默认 `investigator: single_agent`，多 Agent 保留为可选项与对照组。
+- Critic 收紧：只复核关键发现（逐条去掉后重新融合，分数变化才算关键；`critic_scope: decisive|all`），无关键发现时跳过 LLM；"引用错位"与 LLM "夸大"类问题只记录不升级；规则核对容忍近似值（"约 / 近 / 超过"后的数字、20 以上 2% 取整误差）；复核员提示词要求只报告事实错误。
+- 评估新增 `single_agent_critic` 方案；离线重算可按 Critic 范围过滤已存问题；汇总跳过记录中没有的方案。
+- 真实评估 d5-critic（同一批 200 笔，0 失败）：Critic 提出问题的交易比例从 98.5% 降到 39.5% / 45.5%，实质性问题比例从 18.5% 降到 8.5% / 5.5%，额外 tokens 约减少 70%；默认配置拦截率 96%、误拒率 2%、每笔 $1.81。"单 Agent 显著优于纯规则"和"多 Agent 显著比单 Agent 贵"在第二次独立运行中再次成立。
+- `docs/evaluation.md` 增加第 5 节（默认配置与 Critic 收紧）并更新结论；README 更新评估表与 Critic 说明。
+- 新增 2 项测试（关键发现与限定范围复核、近似值与升级策略）；100 项离线测试、ruff、mypy 通过。

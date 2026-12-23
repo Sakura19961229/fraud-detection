@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     workflow_max_page_size: int = Field(default=100, ge=1, le=500)
     workflow_max_retries: int = Field(default=3, ge=0, le=20)
     # Which investigator the decision workflow uses; compare both with `eval agents`.
-    investigator: Literal["multi_agent", "single_agent"] = "multi_agent"
+    investigator: Literal["multi_agent", "single_agent"] = "single_agent"
     investigation_max_rounds: int = Field(default=2, ge=1, le=5)
     expert_max_tool_calls: int = Field(default=3, ge=1, le=10)
     expert_timeout_seconds: float = Field(default=45.0, gt=0)
@@ -89,6 +89,8 @@ class Settings(BaseSettings):
     decision_decline_at: int = Field(default=85, ge=0, le=100)
     decision_min_confidence: float = Field(default=0.75, ge=0, le=1)
     critic_llm_enabled: bool = True
+    # "decisive": only findings that move the fused score are reviewed (less noise, fewer tokens).
+    critic_scope: Literal["decisive", "all"] = "decisive"
     # Langfuse tracing is enabled only when both keys are set.
     langfuse_public_key: str | None = None
     langfuse_secret_key: SecretStr | None = None

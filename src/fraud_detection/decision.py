@@ -33,6 +33,7 @@ from fraud_detection.critic import (
     LlmCritic,
     assess_materiality,
     build_llm_critic,
+    decisive_findings,
     review,
 )
 from fraud_detection.features import SqliteFeatureStore
@@ -365,7 +366,8 @@ def build_decision_graph(
         route = RouteDecision.model_validate(state["route"])
         report = InvestigationReport.model_validate(state["report"])
         fusion = FusionResult.model_validate(state["fusion"])
-        verdict = await review(report, state["transaction"], llm_critic)
+        focus = decisive_findings(route, report) if settings.critic_scope == "decisive" else None
+        verdict = await review(report, state["transaction"], llm_critic, focus)
         verdict = assess_materiality(route, report, fusion, verdict, settings)
         return {"critic": verdict.model_dump(mode="json")}
 
