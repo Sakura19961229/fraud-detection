@@ -26,3 +26,11 @@ def test_file_logging_and_rotation(tmp_path: Path) -> None:
     assert "very-secret-value" not in combined
     assert "authorization=***" in combined
     assert (tmp_path / "app.log.1").exists()
+
+
+def test_card_redaction_requires_luhn_and_skips_identifiers() -> None:
+    assert redact("card 4111111111111111") == "card [REDACTED_CARD]"
+    assert redact("5500 0000 0000 0004") == "[REDACTED_CARD]"
+    # Version strings and other long numbers are not card numbers.
+    assert redact("scorecard-20261213135249") == "scorecard-20261213135249"
+    assert redact("id 4111111111111112") == "id 4111111111111112"  # fails Luhn

@@ -1,0 +1,52 @@
+# Local stack: API + review workbench, optionally Langfuse (profile "tracing").
+#
+#   1. build the dataset on the host first:  uv run fraud-detection data build --source ...
+#   2. docker compose up --build                           # API :8000, workbench :8501
+#   3. docker compose --profile tracing up --build         # plus Langfuse on :3000
+#
+# config.json (keys, models) is mounted read-only; environment variables below only override
+# values that differ inside the containers.
+services:
+  api:
+    build: .
+    image: fraud-detection:local
+    ports:
+      - "8000:8000"
+    environment:
+      DATA_BACKEND: sqlite
+      FRAUD_DB_PATH: data/fraud.db
+      LANGFUSE_BASE_URL: http://langfuse-web:3000
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./data/fraud.db:/app/data/fraud.db:ro
+      - ./data/eval:/app/data/eval:ro
+      - app-checkpoints:/app/data/checkpoints
+      - app-audit:/app/data/audit
+      - app-logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  ui:
+    image: fraud-detection:local
+    depends_on:
+      api:
+        condition: service_healthy
+    command:
+      - streamlit
+      - run
+      - src/fraud_detection/workbench.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+    environment:
+      FRAUD_API_URL: http://api:8000
+    ports:
+      - "8501:8501"
+
+volumes:
+  app-checkpoints:
+  app-audit:
+  app-logs:

@@ -1051,7 +1051,7 @@ class SingleAgentInvestigator:
             feedback=None,
             tools=list(tools.values()),
             max_tool_calls=self._settings.expert_max_tool_calls * len(ExpertDomain),
-            label="全部领域（单 Agent 基线）",
+            label="全部领域（单 Agent）",
         )
         degraded: list[str] = []
         valid: list[Finding] = []
@@ -1095,7 +1095,8 @@ class SingleAgentInvestigator:
                 domain=domain,
                 round=1,
                 status="FAILED" if degraded else "OK",
-                summary=summary,
+                # One summary for the whole run, shown once on the first domain.
+                summary=summary if domain == ExpertDomain.BEHAVIOR else "",
                 findings=[f for f in valid if domain_of(f) == domain],
                 rejected_findings=[f for f in rejected if domain_of(f) == domain],
                 evidence=[
@@ -1125,7 +1126,7 @@ class SingleAgentInvestigator:
             transaction_id=transaction.transaction_id,
             route=decision,
             plan=InvestigationPlan(
-                domains=list(ExpertDomain), rationale="单 Agent 基线：一次调查所有领域"
+                domains=list(ExpertDomain), rationale="单 Agent：一个调查员覆盖所有领域"
             ),
             rounds=1,
             reports=reports,

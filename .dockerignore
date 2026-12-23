@@ -1,0 +1,16 @@
+.venv
+.git
+.idea
+.test-tmp
+.mypy_cache
+.ruff_cache
+__pycache__
+logs
+config.json
+.env
+data/raw
+data/*.db
+data/*.db.tmp
+data/checkpoints
+data/audit
+data/eval

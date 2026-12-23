@@ -104,7 +104,7 @@ DeepSeek Live 模式写在项目根目录的 `config.json`（已加入 `.gitigno
 ```
 
 - 使用第三方转发的 Key 时，把 `deepseek_base_url` 改成服务商提供的 OpenAI 兼容地址。
-- `config.json` 优先级高于环境变量和 `.env`；键名与 `Settings` 字段同名，其他配置项也可以写在这里。
+- 优先级：环境变量 > `config.json` > `.env`。日常配置都写在 `config.json`（键名与 `Settings` 字段同名）；环境变量只用于 Docker Compose 等部署场景覆盖少数与主机相关的值。
 - `deepseek_thinking` 默认 `disabled`：DeepSeek 思考模式下多轮 Tool Calling 需要回传 `reasoning_content`，LangChain 的 Chat Completions 客户端不会回传，开启后 Phase 1 工具调用可能失败。开启时 `deepseek_reasoning_effort` 才生效（可填 `minimal`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`，服务端分别映射到 low/high/max 三档）。
 
 供应商不会自动降级或切换：所选供应商缺少 Key 时返回 503，调用失败时返回 502。OpenAI 使用 Responses API；DeepSeek 使用 OpenAI-compatible Chat Completions。Phase 1 与 Phase 2 共用同一供应商配置。
@@ -238,6 +238,40 @@ uv run fraud-detection eval report --run-name d5-live --false-decline 25 --revie
 ### Langfuse 追踪
 
 在 `config.json` 中配置 `langfuse_public_key`、`langfuse_secret_key`、`langfuse_base_url`（自托管或 Langfuse Cloud）即可开启；未配置时不追踪。每笔交易对应一条 trace（`session_id` 为交易 ID），包含图节点、专家的 LLM 调用和工具调用。上报内容会先经过与日志相同的脱敏（卡号、Key）。
+
+## 审核工作台与 Docker（D6）
+
+![审核工作台：待 OTP 验证的灰区交易](docs/images/workbench-otp.png)
+
+Streamlit 审核工作台（`src/fraud_detection/workbench.py`）只通过 HTTP 调用 `/v3` API，包含四个页面：
+
+- **提交交易**：选择内置场景或编辑交易 JSON，提交后自动轮询后台调查结果；可选"使用新的交易 ID"，以便重复演示同一场景。
+- **待处理队列**：等待 OTP 或人工复核的交易，可直接模拟 OTP 结果或提交复核结论。
+- **最近决策**：每笔决策的路由因子、各领域调查发现（可查看每条证据的原文）、融合分解、Critic 复核与原始 JSON。
+- **评估结果**：读取 `data/eval/*/summary.json`，展示各方案的成本对比与指标表。
+
+本地运行：
+
+```bash
+uv run uvicorn fraud_detection.api:app --port 8000
+uv run streamlit run src/fraud_detection/workbench.py        # http://localhost:8501
+```
+
+Docker Compose（先在本机构建好 `data/fraud.db`）：
+
+```bash
+docker compose up -d --build                                                   # API :8000 + 工作台 :8501
+docker compose -f docker-compose.yml -f docker-compose.tracing.yml up -d --build   # 再加 Langfuse :3000
+docker compose -f docker-compose.yml -f docker-compose.tracing.yml down        # 停止
+```
+
+- 同一个镜像同时运行 API 和工作台。`config.json` 以只读方式挂载；`data/fraud.db` 和评估结果只读挂载；checkpoint、审计与日志放在命名卷中，避免 SQLite WAL 经过宿主机文件共享。
+- 容器内需要改写的少数值（Langfuse 地址、数据库路径）通过 Compose 环境变量覆盖：环境变量优先级高于 `config.json`。
+- `docker-compose.tracing.yml` 精简自 Langfuse 官方 v4 配置（web、worker、ClickHouse、MinIO、Redis、Postgres），只对外暴露 3000 端口，启动时自动创建组织、项目、演示 key 与登录账号（`admin@example.com` / `fraud-demo-123`）。**这些都是公开的本地演示凭据，不要用于任何共享环境。**
+
+![Langfuse 中一笔交易的完整调用树](docs/images/langfuse-trace.png)
+
+每笔决策在 Langfuse 中是一条名为 `fraud-decision` 的 trace（`session_id` = 交易 ID、`user_id` = 用户），包含图节点、每次工具调用、LLM 调用的 token 用量，以及 OTP / 人工复核的中断点。上报内容会先脱敏：卡号识别使用 Luhn 校验，避免把版本号这类长数字误判为卡号。
 
 ## CLI 使用
 

@@ -88,3 +88,16 @@ def test_selected_provider_requires_its_own_key(
     )
     with pytest.raises(LlmConfigurationError, match=message):
         build_chat_model(settings)
+
+
+def test_environment_overrides_config_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        '{"langfuse_base_url": "http://localhost:3000", "deepseek_model": "deepseek-flash"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("fraud_detection.config.CONFIG_FILE", config_file)
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "http://langfuse-web:3000")
+    settings = Settings()
+    assert settings.langfuse_base_url == "http://langfuse-web:3000"
+    assert settings.deepseek_model == "deepseek-flash"

@@ -286,6 +286,14 @@ class DecisionStore:
             )
             await connection.commit()
 
+    async def list_recent(self, limit: int) -> list[DecisionResult]:
+        async with aiosqlite.connect(self._path) as connection:
+            cursor = await connection.execute(
+                "SELECT result_json FROM decision_runs ORDER BY updated_at DESC LIMIT ?", (limit,)
+            )
+            rows = await cursor.fetchall()
+        return [DecisionResult.model_validate_json(str(row[0])) for row in rows]
+
     async def list_stuck(self) -> list[DecisionResult]:
         async with aiosqlite.connect(self._path) as connection:
             cursor = await connection.execute(
@@ -511,6 +519,10 @@ class DecisionService:
             raise DecisionNotFoundError(f"没有交易 {transaction_id} 的决策记录")
         return result
 
+    async def list_recent(self, limit: int = 20) -> list[DecisionResult]:
+        await self.initialize()
+        return await self._store.list_recent(limit)
+
     async def list_pending(self, limit: int = 20) -> list[PendingDecision]:
         await self.initialize()
         return await self._store.list_pending(limit)
@@ -622,7 +634,10 @@ class DecisionService:
     async def _run(self, result: DecisionResult, graph_input: Any) -> DecisionResult:
         config = self._config(result.thread_id)
         trace = self._tracing.config(
-            session_id=result.transaction_id, tags=["decision"], user_id=result.user_id
+            session_id=result.transaction_id,
+            tags=["decision"],
+            user_id=result.user_id,
+            name="fraud-decision",
         )
         try:
             await self._graph.ainvoke(graph_input, {**config, **trace})

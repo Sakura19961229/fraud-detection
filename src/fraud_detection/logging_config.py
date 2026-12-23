@@ -13,11 +13,32 @@ _SECRET_PATTERNS = (
 )
 
 
+def _luhn_valid(digits: str) -> bool:
+    total = 0
+    for index, char in enumerate(reversed(digits)):
+        digit = int(char)
+        if index % 2 == 1:
+            digit = digit * 2 - 9 if digit > 4 else digit * 2
+        total += digit
+    return total % 10 == 0
+
+
+def _mask_card(match: re.Match[str]) -> str:
+    text = match.group(0)
+    digits = re.sub(r"\D", "", text)
+    preceding = match.string[max(0, match.start() - 2) : match.start()]
+    # Identifiers such as "scorecard-20261213135249" are not card numbers; real card numbers
+    # pass the Luhn checksum, which also filters most other long digit runs.
+    if re.fullmatch(r"[A-Za-z]-", preceding) or not _luhn_valid(digits):
+        return text
+    return "[REDACTED_CARD]"
+
+
 def redact(value: str) -> str:
-    """Mask common credentials and payment-card-like digit sequences."""
+    """Mask common credentials and payment-card numbers (Luhn-valid digit sequences)."""
     result = value
     result = _SECRET_PATTERNS[0].sub(lambda match: f"{match.group(1)}=***", result)
-    result = _SECRET_PATTERNS[1].sub("[REDACTED_CARD]", result)
+    result = _SECRET_PATTERNS[1].sub(_mask_card, result)
     result = _SECRET_PATTERNS[2].sub("sk-***", result)
     return result
 

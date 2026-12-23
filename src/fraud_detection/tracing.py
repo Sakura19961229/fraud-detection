@@ -40,7 +40,12 @@ class Tracing:
         )
 
     def config(
-        self, *, session_id: str, tags: list[str], user_id: str | None = None
+        self,
+        *,
+        session_id: str,
+        tags: list[str],
+        user_id: str | None = None,
+        name: str | None = None,
     ) -> dict[str, Any]:
         """RunnableConfig fragment to merge into an outermost ``ainvoke`` / ``astream`` call."""
         if not self.enabled:
@@ -51,7 +56,10 @@ class Tracing:
         metadata: dict[str, Any] = {"langfuse_session_id": session_id, "langfuse_tags": tags}
         if user_id:
             metadata["langfuse_user_id"] = user_id
-        return {"callbacks": [handler], "metadata": metadata}
+        config: dict[str, Any] = {"callbacks": [handler], "metadata": metadata}
+        if name:
+            config["run_name"] = name  # becomes the trace name in Langfuse
+        return config
 
     def flush(self) -> None:
         if self._client is not None:

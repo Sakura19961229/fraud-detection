@@ -25,6 +25,13 @@ dev = [
     "pytest-cov>=6.2.0",
     "ruff>=0.12.0",
 ]
+ui = [
+    "httpx>=0.28",
+    "streamlit>=1.40",
+]
+
+[tool.uv]
+default-groups = ["dev", "ui"]
 
 [project.scripts]
 fraud-detection = "fraud_detection.cli:app"
@@ -57,3 +64,7 @@ packages = ["fraud_detection"]
 [[tool.mypy.overrides]]
 module = "tests.*"
 disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = ["altair.*", "pandas.*"]
+ignore_missing_imports = true

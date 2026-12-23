@@ -36,6 +36,7 @@ from fraud_detection.models import (
     HealthResponse,
     InvestigationResult,
     InvestigationStreamEvent,
+    Scenario,
     Transaction,
 )
 from fraud_detection.phase2_models import (
@@ -198,6 +199,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except DecisionConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @application.get("/v3/scenarios", response_model=list[Scenario])
+    async def list_v3_scenarios() -> list[Scenario]:
+        """数据集内置的 replay 演示场景（只读）。"""
+        if gateway is None:
+            raise HTTPException(status_code=503, detail=v3_error)
+        return SqliteFraudRepository(active_settings.fraud_db_path).list_scenarios()
+
+    @application.get("/v3/decisions", response_model=list[DecisionResult])
+    async def list_v3_decisions(
+        limit: int = Query(default=20, ge=1, le=100), x_api_key: str | None = Header(default=None)
+    ) -> list[DecisionResult]:
+        """最近更新的决策记录。"""
+        check_api_key(x_api_key)
+        return await require_decisions().list_recent(limit)
+
+    @application.get("/v3/evaluations", response_model=list[str])
+    async def list_evaluations() -> list[str]:
+        """已有汇总结果的评估运行名。"""
+        root = active_settings.eval_dir
+        if not root.is_dir():
+            return []
+        return sorted(p.parent.name for p in root.glob("*/summary.json"))
+
+    @application.get("/v3/evaluations/{run_name}")
+    async def get_evaluation(run_name: str) -> dict[str, Any]:
+        """某次评估的汇总结果（summary.json）。"""
+        path = active_settings.eval_dir / run_name / "summary.json"
+        if "/" in run_name or ".." in run_name or not path.is_file():
+            raise HTTPException(status_code=404, detail=f"没有评估运行 {run_name}")
+        result: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        return result
 
     @application.get("/v3/reviews", response_model=list[PendingDecision])
     async def list_v3_reviews(

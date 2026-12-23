@@ -47,7 +47,7 @@
 | D3 | 4 个子 Agent + 有界 Orchestrator（LangGraph 子图 + `Send` 并行）、引用校验、超时降级 | 已完成 |
 | D4 | 评分融合、Critic、OTP/转人工 interrupt、feedback 写入（最小闭环） | 已完成 |
 | D5 | 评估：replay 分层抽样，对比纯规则 / 单 Agent / 多 Agent+Critic 的召回、误报、复核率、引用准确率、延迟、成本；接入 Langfuse | 已完成 |
-| D6 | Streamlit 审核工作台（调查时间线 + 人工审批）、Docker Compose | 未开始 |
+| D6 | Streamlit 审核工作台（调查时间线 + 人工审批）、Docker Compose | 已完成 |
 | D7 | README（架构图、评估表、Demo GIF）、简历要点与面试问答 | 未开始 |
 
 D1–D5 必须完成；D6、D7 视进度取舍。
@@ -76,6 +76,7 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - D3 多 Agent 调查：LLM 主管规划 + 4 个领域专家并行（`Send`），工具绑定交易时间点，`evidence_ref` 引用校验，每专家 ≤3 次工具调用，≤2 轮覆盖率收敛，专家失败/超时降级重试，`investigate-v3` 命令。
 - D4 决策闭环：确定性评分融合（只计新证据）、四档决策、规则 + LLM 双层 Critic 与实质性检验、OTP / 人工复核 interrupt + checkpoint、决策记录 / 反馈 / outbox 同事务写入、标签回填与按来源统计、`decide` / `resume` / `reviews` / `feedback` 命令与 `/v3` 决策 API。
 - D5 评估：四方案成对评估框架（分层抽样、共同随机数模拟 OTP / 人工、按真实欺诈率加权的期望成本、Wilson 区间、可续跑、离线重算融合）、单 Agent 基线、fusion-v2 / v3、专家信息隔离、逐条解析、阈值扫描、Langfuse 追踪（含脱敏）、启动时恢复中断任务、`investigator` 可配置；结论见 `docs/evaluation.md`。
+- D6 工作台与部署：Streamlit 审核工作台（提交、队列、决策详情、评估图表）、`/v3/scenarios|decisions|evaluations` 只读接口、Dockerfile 与 Compose（API + 工作台）、Langfuse v4 自托管叠加配置、trace 命名、Luhn 卡号脱敏。
 
 ## 当前技术决策与限制
 
@@ -88,11 +89,10 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 
 ## 下一步工作
 
-1. D6：审核工作台 UI（调查时间线、证据与 Critic 问题展示、OTP / 人工审批）与 Docker Compose（可选带 Langfuse 自托管）。
-2. D7：README、架构图、Demo GIF、简历要点与面试问答。
-3. 阈值扫描是样本内结果（默认配置可从 $1.81 降到 $1.26），需在新样本上验证后再采用。
-4. Langfuse 只用内存导出器验证过，尚未连接真实服务。
-5. 偶发失败：`test_phase2.py::test_medium_interrupt_query_list_and_approve` 约 300 次运行中出现 2 次（创建后立刻查询返回 404），断言已附带响应体以便下次诊断。
+1. D7：README 重写（架构图、亮点、评估表、截图 / Demo GIF）、简历要点与面试问答。
+2. 阈值扫描是样本内结果（默认配置可从 $1.81 降到 $1.26），需在新样本上验证后再采用。
+3. 工作台调查中只显示"调查中"，没有实时时间线；如需实时展示可为 `/v3` 增加 SSE 事件流。
+4. 偶发失败：`test_phase2.py::test_medium_interrupt_query_list_and_approve` 约 300 次运行中出现 2 次（创建后立刻查询返回 404），断言已附带响应体以便下次诊断。
 
 ## 迭代记录
 
@@ -212,3 +212,14 @@ D1–D5 必须完成；D6、D7 视进度取舍。
 - 真实评估 d5-critic（同一批 200 笔，0 失败）：Critic 提出问题的交易比例从 98.5% 降到 39.5% / 45.5%，实质性问题比例从 18.5% 降到 8.5% / 5.5%，额外 tokens 约减少 70%；默认配置拦截率 96%、误拒率 2%、每笔 $1.81。"单 Agent 显著优于纯规则"和"多 Agent 显著比单 Agent 贵"在第二次独立运行中再次成立。
 - `docs/evaluation.md` 增加第 5 节（默认配置与 Critic 收紧）并更新结论；README 更新评估表与 Critic 说明。
 - 新增 2 项测试（关键发现与限定范围复核、近似值与升级策略）；100 项离线测试、ruff、mypy 通过。
+
+### 2026-12-23 — D6 审核工作台、Docker 与 Langfuse 自托管
+
+- 新增 `workbench.py`（Streamlit，只调用 HTTP API）：提交交易并轮询后台调查、待处理队列（OTP 与人工复核操作）、最近决策详情（路由因子、各领域发现与证据原文、融合分解、Critic 复核、原始 JSON）、评估结果（单系列条形图，配色经 dataviz 校验脚本验证，附数据表）。
+- API 新增 `/v3/scenarios`、`/v3/decisions`、`/v3/evaluations`、`/v3/evaluations/{run}` 只读接口（防路径穿越）；`ui` 依赖组纳入默认安装组。
+- 新增 `Dockerfile`（单镜像运行 API 与工作台）、`.dockerignore`、`docker-compose.yml`（只读挂载 config.json 与数据库，checkpoint / 审计 / 日志用命名卷）、`docker-compose.tracing.yml`（Langfuse v4 精简自托管，内部数据库不映射主机端口，无界面初始化演示 key）。
+- 配置优先级调整为：环境变量 > config.json > .env，使 Compose 能覆盖容器相关的值；用户本机未设置这些环境变量，行为不变。
+- 用 chrome-devtools 实际操作验证：本地与 Docker 中提交灰区交易 → 后台调查 → 人工复核拒绝 / OTP 失败拒绝；评估页图表与表格；Langfuse 中每笔决策一条 trace（22 个观测点：图节点、9 次工具调用、4 次 LLM 调用、OTP 中断）。
+- 修复两个由真实运行发现的问题：卡号脱敏把校准版本号 `scorecard-20261213135249` 误判为卡号（改为 Luhn 校验并排除"字母-"开头的标识符）；单 Agent 的总结在每个领域重复显示、规划文字仍写"基线"。
+- trace 名称由默认的 `LangGraph` 改为 `fraud-decision`。
+- 新增 3 项测试（环境变量覆盖 config.json、Luhn 脱敏、工作台只读接口）；103 项离线测试、ruff、mypy 通过。

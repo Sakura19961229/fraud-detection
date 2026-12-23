@@ -18,7 +18,9 @@ CONFIG_FILE = Path("config.json")
 class Settings(BaseSettings):
     """Runtime configuration.
 
-    Priority: init kwargs > config.json > environment variables > .env.
+    Priority: init kwargs > environment variables > config.json > .env. Day-to-day settings
+    (keys, models) live in config.json; environment variables exist so that deployments such
+    as Docker Compose can override a few host-specific values (service URLs, paths).
     """
 
     model_config = SettingsConfigDict(
@@ -39,8 +41,8 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
             init_settings,
-            JsonConfigSettingsSource(settings_cls, json_file=CONFIG_FILE),
             env_settings,
+            JsonConfigSettingsSource(settings_cls, json_file=CONFIG_FILE),
             dotenv_settings,
             file_secret_settings,
         )
@@ -78,6 +80,7 @@ class Settings(BaseSettings):
     workflow_page_size: int = Field(default=20, ge=1, le=100)
     workflow_max_page_size: int = Field(default=100, ge=1, le=500)
     workflow_max_retries: int = Field(default=3, ge=0, le=20)
+    eval_dir: Path = Path("data/eval")
     # Which investigator the decision workflow uses; compare both with `eval agents`.
     investigator: Literal["multi_agent", "single_agent"] = "single_agent"
     investigation_max_rounds: int = Field(default=2, ge=1, le=5)
